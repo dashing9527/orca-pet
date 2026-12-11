@@ -537,8 +537,12 @@ export default async function activate(orca) {
     return binDir ? path.join(binDir, 'orca-pet.cfg') : '';
   }
   function getSkinsDir() {
-    const binDir = getBinDir();
-    return binDir ? path.join(binDir, 'skins') : '';
+    if (!resolvedPetRoot) return '';
+    const binSkins = path.join(resolvedPetRoot, 'bin', 'skins');
+    if (fs.existsSync(binSkins)) return binSkins;
+    const repoSkins = path.join(resolvedPetRoot, 'skins');
+    if (fs.existsSync(repoSkins)) return repoSkins;
+    return binSkins;
   }
   function getLogsDir() {
     return resolvedPetRoot ? path.join(resolvedPetRoot, 'logs') : '';
@@ -735,27 +739,49 @@ export default async function activate(orca) {
     let source = 'unresolved';
     discoveredCandidates = [];
 
+    const candidates = preferDiscovery ? await discoverRunningPetCandidates() : [];
+    discoveredCandidates = candidates;
+    const runningAvalonia = candidates.filter((c) => c.isAvalonia);
+
     if (configuredPetRoot) {
       const candidate = normalizePetRoot(configuredPetRoot);
-      if (candidate && fs.existsSync(path.join(candidate, 'bin', 'OrcaPet.exe'))) {
+      const hasExe = Boolean(candidate && fs.existsSync(path.join(candidate, 'bin', 'OrcaPet.exe')));
+      const isAv = Boolean(hasExe && isAvaloniaPetRoot(candidate));
+
+      if (hasExe && isAv) {
         nextRoot = candidate;
         source = 'setting';
+      } else {
+        const dropReason = !hasExe
+          ? 'missing bin/OrcaPet.exe'
+          : 'non-Avalonia directory (missing OrcaPet.Core.dll / Avalonia.Base.dll)';
+        if (runningAvalonia.length === 1) {
+          nextRoot = runningAvalonia[0].root;
+          source = 'running-process-avalonia';
+          orca.log(`[pet-state-bridge] discarding configured petRoot="${candidate}" (${dropReason}); auto-corrected to running Avalonia root="${nextRoot}".`);
+        } else if (runningAvalonia.length > 1) {
+          source = 'multiple-candidates';
+          orca.log(`[pet-state-bridge] discarding configured petRoot="${candidate}" (${dropReason}); found ${runningAvalonia.length} running Avalonia candidates.`);
+        } else if (hasExe) {
+          // No running Avalonia found; keep valid non-Avalonia setting only as last resort and log why
+          nextRoot = candidate;
+          source = 'setting';
+          orca.log(`[pet-state-bridge] configured petRoot="${candidate}" is non-Avalonia, keeping as fallback since no running Avalonia instance was found.`);
+        } else {
+          orca.log(`[pet-state-bridge] discarding invalid configured petRoot="${candidate}" (${dropReason}).`);
+        }
       }
-    } else if (preferDiscovery) {
-      const candidates = await discoverRunningPetCandidates();
-      discoveredCandidates = candidates;
-      if (candidates.length === 1) {
+    }
+
+    if (!nextRoot && source !== 'multiple-candidates' && preferDiscovery) {
+      if (runningAvalonia.length === 1) {
+        nextRoot = runningAvalonia[0].root;
+        source = candidates.length > 1 ? 'running-process-avalonia' : 'running-process';
+      } else if (candidates.length === 1) {
         nextRoot = candidates[0].root;
         source = 'running-process';
       } else if (candidates.length > 1) {
-        const avaloniaOnly = candidates.filter((c) => c.isAvalonia);
-        if (avaloniaOnly.length === 1) {
-          nextRoot = avaloniaOnly[0].root;
-          source = 'running-process-avalonia';
-        } else {
-          // Multiple ambiguous candidates: let panel user choose explicitly
-          source = 'multiple-candidates';
-        }
+        source = 'multiple-candidates';
       }
     }
 
@@ -1242,22 +1268,49 @@ export default async function activate(orca) {
 
   if (orca.panels && typeof orca.panels.handle === 'function') {
     orca.panels.handle('pet.getState', async () => {
-      if (!resolvedPetRoot) {
-        await resolvePaths(true);
-      }
+      // Re-validate petRoot on panel refresh so stale WPF setting or late-started Avalonia pet self-heals immediately
+      await resolvePaths(true);
       ensureTodayStats();
-      const cfgPath = getCfgPath();
+
+      // Single resolved root snapshot used consistently for process, cfg, skins, logs, and paths
+      const activeRoot = resolvedPetRoot;
+      const binDir = activeRoot ? path.join(activeRoot, 'bin') : '';
+      const exePath = binDir ? path.resolve(binDir, 'OrcaPet.exe') : '';
+      const cfgPath = binDir ? path.join(binDir, 'orca-pet.cfg') : '';
+      const skinsDir = getSkinsDir();
+      const logsDir = activeRoot ? path.join(activeRoot, 'logs') : '';
+
       const cfg = cfgPath ? parseCfg(cfgPath) : parseCfg('');
-      const proc = getPetExePath() ? await queryPetProcessInfo(getPetExePath()) : { running: false, pid: null, memoryMb: 0 };
-      const skins = getSkinsDir() ? scanSkins(getSkinsDir()) : [];
-      const latestCrash = getLogsDir() ? findLatestCrashLog(getLogsDir()) : null;
-      const defaultStateForRoot = resolvedPetRoot ? path.join(resolvedPetRoot, 'state.json') : '';
+      const proc = exePath && fs.existsSync(exePath)
+        ? await queryPetProcessInfo(exePath)
+        : { running: false, pid: null, memoryMb: 0 };
+
+      if (!proc.running) {
+        if (!activeRoot) {
+          proc.reason = petRootSource === 'multiple-candidates'
+            ? '检测到多个宠物候选，请在下方选择'
+            : '未解析到宠物安装目录';
+        } else if (!fs.existsSync(exePath)) {
+          proc.reason = `找不到 exe（${exePath}）`;
+        } else {
+          const other = discoveredCandidates.find(
+            (c) => c.exePath && c.exePath.toLowerCase() !== exePath.toLowerCase(),
+          );
+          proc.reason = other
+            ? `进程路径不匹配（当前运行中为 PID ${other.pid || '?'}：${other.root}）`
+            : '进程未启动';
+        }
+      }
+
+      const skins = skinsDir ? scanSkins(skinsDir) : [];
+      const latestCrash = logsDir ? findLatestCrashLog(logsDir) : null;
+      const defaultStateForRoot = activeRoot ? path.join(activeRoot, 'state.json') : '';
       const petStatePath = cfg.StateFilePath && cfg.StateFilePath.trim()
         ? path.resolve(cfg.StateFilePath.trim())
         : (defaultStateForRoot ? path.resolve(defaultStateForRoot) : '');
       const pluginStatePath = stateFilePath ? path.resolve(stateFilePath) : '';
       const statePathMismatch = Boolean(
-        !resolvedPetRoot || (petStatePath && pluginStatePath && petStatePath.toLowerCase() !== pluginStatePath.toLowerCase()),
+        !activeRoot || (petStatePath && pluginStatePath && petStatePath.toLowerCase() !== pluginStatePath.toLowerCase()),
       )
         ? { pluginPath: pluginStatePath || '(未定位)', petPath: petStatePath || '(未定位)' }
         : null;
@@ -1281,13 +1334,13 @@ export default async function activate(orca) {
           showFinishToast: parseBool(cfg.ShowFinishToast, true),
         },
         paths: {
-          petRoot: resolvedPetRoot || configuredPetRoot || '',
+          petRoot: activeRoot || configuredPetRoot || '',
           petRootSource,
           candidates: discoveredCandidates,
           stateFilePath: pluginStatePath,
           petStatePath,
           cfgPath,
-          isAligned: Boolean(resolvedPetRoot && !statePathMismatch),
+          isAligned: Boolean(activeRoot && !statePathMismatch),
         },
         skins,
         process: proc,

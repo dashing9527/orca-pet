@@ -107,7 +107,10 @@
       $('procText').textContent = `运行中 · PID ${proc.pid} · 工作集 ${Number(proc.memoryMb || 0).toFixed(1)} MB`;
     } else {
       dot.className = state.crashCircuitOpen ? 'dot warn' : 'dot';
-      $('procText').textContent = state.crashCircuitOpen ? '已熔断停止（10分钟内异常超3次）' : '未运行';
+      const reason = proc.reason ? `（${proc.reason}）` : '';
+      $('procText').textContent = state.crashCircuitOpen
+        ? '已熔断停止（10分钟内异常超3次）'
+        : `未运行${reason}`;
     }
 
     const crashBox = $('crashBox');
