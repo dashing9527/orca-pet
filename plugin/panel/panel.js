@@ -58,8 +58,30 @@
   }
 
   const $ = (id) => document.getElementById(id);
+  const AUTO_REFRESH_MS = 4000;
   let toastTimer = null;
+  let autoRefreshTimer = null;
+  let isLoadingState = false;
   let dailyReportText = '';
+  let lastProcSig = '';
+  let lastSkinsSig = '';
+  let lastPetRoot = '';
+
+  function setInputIfNotFocused(id, value) {
+    const inp = $(id);
+    if (!inp) return;
+    if (document.activeElement === inp) return;
+    inp.value = value;
+  }
+
+  function flashStatusLine() {
+    const line = $('procDot') && $('procDot').parentElement;
+    if (!line) return;
+    line.classList.remove('flash');
+    void line.offsetWidth;
+    line.classList.add('flash');
+    setTimeout(() => line.classList.remove('flash'), 900);
+  }
 
   function showNotice(msg) {
     const bar = $('toastBar');
@@ -113,6 +135,14 @@
         : `未运行${reason}`;
     }
 
+    const paths = state.paths || {};
+    const curPetRoot = String(paths.petRoot || '');
+    const curProcSig = `${Boolean(proc.running)}|${proc.pid || ''}|${curPetRoot}|${Boolean(state.crashCircuitOpen)}`;
+    if (lastProcSig && curProcSig !== lastProcSig) {
+      flashStatusLine();
+    }
+    lastProcSig = curProcSig;
+
     const crashBox = $('crashBox');
     clearChildren(crashBox);
     if (state.statePathMismatch) {
@@ -132,9 +162,8 @@
       crashBox.style.display = 'none';
     }
 
-    const paths = state.paths || {};
-    $('inpPetRoot').value = paths.petRoot || '';
-    $('inpStatePath').value = paths.stateFilePath || '';
+    setInputIfNotFocused('inpPetRoot', paths.petRoot || '');
+    setInputIfNotFocused('inpStatePath', paths.stateFilePath || '');
     const pathHint = $('pathStatusHint');
     if (paths.petRoot) {
       const srcLabel = paths.petRootSource === 'setting'
@@ -171,15 +200,15 @@
     $('chkPrivacyMode').checked = Boolean(cfg.privacyMode);
     $('chkAutoDnd').checked = cfg.autoDndFullscreen !== false;
     $('chkManualDnd').checked = Boolean(cfg.manualDnd);
-    $('numStuck').value = cfg.stuckMinutes ?? 10;
+    setInputIfNotFocused('numStuck', cfg.stuckMinutes ?? 10);
     $('chkAutoStart').checked = Boolean(cfg.autoStart);
     $('chkAutoSwitch').checked = Boolean(cfg.autoSwitch);
     $('chkMiniMode').checked = Boolean(cfg.miniMode);
     $('chkStartToast').checked = Boolean(cfg.showStartToast);
     $('chkProgressToast').checked = Boolean(cfg.showProgressToast);
     $('chkFinishToast').checked = Boolean(cfg.showFinishToast);
-    $('numDwell').value = cfg.minDwellSeconds ?? 9;
-    $('numFallback').value = cfg.fallbackPollSeconds ?? 60;
+    setInputIfNotFocused('numDwell', cfg.minDwellSeconds ?? 9);
+    setInputIfNotFocused('numFallback', cfg.fallbackPollSeconds ?? 60);
 
     const rep = state.dailyReport || {};
     const mins = Math.round((Number(rep.totalDurationMs) || 0) / 60000);
@@ -207,54 +236,100 @@
       btn.classList.toggle('active', btn.dataset.theme === curTheme);
     });
 
-    // Safe DOM construction for skin cards & mapping rows (zero innerHTML!)
-    const grid = $('skinGrid');
-    const mapList = $('mappingList');
-    clearChildren(grid);
-    clearChildren(mapList);
+    // Reload skin cards & thumbnails automatically whenever petRoot or skin list/selection changes
+    const skinsArr = Array.isArray(state.skins) ? state.skins : [];
+    const skinsSig = JSON.stringify({
+      root: curPetRoot,
+      active: cfg.skinId || '',
+      items: skinsArr.map((s) => [s.id, s.displayName, s.builtin, s.forText || '', Boolean(s.thumbDataUrl)]),
+    });
+    const mappingFocused = $('mappingList') && $('mappingList').contains(document.activeElement);
+    const rootChanged = curPetRoot !== lastPetRoot;
+    lastPetRoot = curPetRoot;
 
-    for (const skin of (state.skins || [])) {
-      const card = el('div', { class: 'skin-card' + (skin.id === cfg.skinId ? ' active' : '') });
-      const thumb = el('div', { class: 'thumb' });
-      if (typeof skin.thumbDataUrl === 'string' && SAFE_PNG_DATA_URL.test(skin.thumbDataUrl)) {
-        const img = el('img', { alt: String(skin.displayName || skin.id || '') });
-        img.setAttribute('src', skin.thumbDataUrl);
-        thumb.appendChild(img);
-      } else {
-        thumb.appendChild(createBuiltinThumbSvg(skin.builtin));
+    if (rootChanged || (skinsSig !== lastSkinsSig && !mappingFocused)) {
+      lastSkinsSig = skinsSig;
+      const grid = $('skinGrid');
+      const mapList = $('mappingList');
+      clearChildren(grid);
+      clearChildren(mapList);
+
+      for (const skin of skinsArr) {
+        const card = el('div', { class: 'skin-card' + (skin.id === cfg.skinId ? ' active' : '') });
+        const thumb = el('div', { class: 'thumb' });
+        if (typeof skin.thumbDataUrl === 'string' && SAFE_PNG_DATA_URL.test(skin.thumbDataUrl)) {
+          const img = el('img', { alt: String(skin.displayName || skin.id || '') });
+          img.setAttribute('src', skin.thumbDataUrl);
+          thumb.appendChild(img);
+        } else {
+          thumb.appendChild(createBuiltinThumbSvg(skin.builtin));
+        }
+        card.appendChild(thumb);
+        card.appendChild(el('div', { class: 'skin-name' }, skin.displayName || skin.id));
+        card.appendChild(el('div', { class: 'skin-tag' }, skin.forText || '手动皮肤'));
+
+        card.addEventListener('click', async () => {
+          await saveCfg({ skinId: skin.id }, `已切换皮肤：${skin.displayName || skin.id}`);
+          await loadState();
+        });
+        grid.appendChild(card);
+
+        const row = el('div', { class: 'map-row' });
+        row.appendChild(el('div', { class: 'map-label', title: skin.id }, skin.displayName || skin.id));
+        const inp = el('input', { type: 'text', placeholder: '留空 / bot:名 / workspace:名' });
+        inp.value = skin.forText || '';
+        inp.addEventListener('change', async () => {
+          await rpc('pet.updateSkinMapping', { skinId: skin.id, forText: inp.value });
+          showNotice(`已保存 ${skin.displayName || skin.id} 映射`);
+          await loadState();
+        });
+        row.appendChild(inp);
+        mapList.appendChild(row);
       }
-      card.appendChild(thumb);
-      card.appendChild(el('div', { class: 'skin-name' }, skin.displayName || skin.id));
-      card.appendChild(el('div', { class: 'skin-tag' }, skin.forText || '手动皮肤'));
-
-      card.addEventListener('click', async () => {
-        await saveCfg({ skinId: skin.id }, `已切换皮肤：${skin.displayName || skin.id}`);
-        await loadState();
-      });
-      grid.appendChild(card);
-
-      const row = el('div', { class: 'map-row' });
-      row.appendChild(el('div', { class: 'map-label', title: skin.id }, skin.displayName || skin.id));
-      const inp = el('input', { type: 'text', placeholder: '留空 / bot:名 / workspace:名' });
-      inp.value = skin.forText || '';
-      inp.addEventListener('change', async () => {
-        await rpc('pet.updateSkinMapping', { skinId: skin.id, forText: inp.value });
-        showNotice(`已保存 ${skin.displayName || skin.id} 映射`);
-        await loadState();
-      });
-      row.appendChild(inp);
-      mapList.appendChild(row);
     }
   }
 
-  async function loadState() {
+  async function loadState(silent = false) {
+    if (isLoadingState) return;
+    isLoadingState = true;
     try {
       const state = await rpc('pet.getState');
       render(state);
     } catch (err) {
-      $('procText').textContent = '读取失败：' + (err && err.message ? err.message : String(err));
+      if (!silent) {
+        $('procText').textContent = '读取失败：' + (err && err.message ? err.message : String(err));
+      }
+    } finally {
+      isLoadingState = false;
     }
   }
+
+  function startAutoRefresh() {
+    if (autoRefreshTimer || document.hidden) return;
+    autoRefreshTimer = setInterval(() => {
+      if (!document.hidden) void loadState(true);
+    }, AUTO_REFRESH_MS);
+  }
+
+  function stopAutoRefresh() {
+    if (autoRefreshTimer) {
+      clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopAutoRefresh();
+    } else {
+      void loadState(true);
+      startAutoRefresh();
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (!document.hidden) void loadState(true);
+  });
+  window.addEventListener('beforeunload', stopAutoRefresh);
 
   $('btnRefresh').addEventListener('click', loadState);
   $('btnStart').addEventListener('click', async () => { await rpc('pet.control', { action: 'start' }); showNotice('已发送启动指令'); setTimeout(loadState, 600); });
@@ -327,4 +402,5 @@
   });
 
   loadState();
+  startAutoRefresh();
 })();

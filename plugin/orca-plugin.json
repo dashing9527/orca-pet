@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pet-state-bridge",
   "name": "Pet State Bridge",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "MIT",
   "description": "事件驱动同步 Orca 状态到桌面宠物，支持随 Orca 自启与异常自愈，并提供侧栏配置面板。",
   "execution": "trusted-worker",

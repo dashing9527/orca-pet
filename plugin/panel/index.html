@@ -108,7 +108,8 @@
     }
     .sec-title { font-weight: 600; font-size: 12.5px; letter-spacing: 0.2px; }
     .muted { color: var(--muted); font-size: 11px; }
-    .status-line { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; font-size: 12px; }
+    .status-line { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; font-size: 12px; padding: 3px 6px; margin-left: -6px; border-radius: 6px; transition: background 0.35s ease; }
+    .status-line.flash { background: var(--accent-soft); }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
     .dot.on { background: var(--ok); box-shadow: 0 0 6px rgba(74, 222, 128, 0.55); }
     .dot.warn { background: var(--danger); }
