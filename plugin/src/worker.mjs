@@ -1,0 +1,1768 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn, execFile } from 'node:child_process';
+
+const WORKER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(WORKER_DIR, '..');
+const DEFAULT_PROJECT_ROOT = path.resolve(PLUGIN_ROOT, '..');
+const DEFAULT_STATE_FILE = path.join(DEFAULT_PROJECT_ROOT, 'state.json');
+
+const REMOTE_ACTIVE_POLL_MS = 60000;
+const REMOTE_IDLE_POLL_MS = 120000;
+const REMOTE_MAX_BACKOFF_MS = 600000;
+const REMOTE_STALE_MS = 180000; // Purge ghost remote tasks after 3 min unreachable
+const PROGRESS_COOLDOWN_MS = 6500;
+const SUMMARY_POLL_INTERVAL_MS = 30000;
+const MAX_RECENT_ACTIONS = 3;
+const CRASH_WINDOW_MS = 10 * 60 * 1000;
+const MAX_CRASHES_IN_WINDOW = 3;
+const SAFE_SKIN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SAFE_ENV_NAME_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function stripMarkdown(raw, maxLen = 72) {
+  if (!raw || typeof raw !== 'string') return '';
+  let s = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|\s)[*_]([^*_]+)[*_](?=\s|$)/g, '$1$2')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/[*`#>]+/g, ' ')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+function summarizeLastLine(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => stripMarkdown(l, 120))
+    .filter((l) => l.length > 0 && !/^\$?$/.test(l));
+  if (lines.length === 0) return '';
+  const last = lines[lines.length - 1];
+  return last.length > 40 ? `${last.slice(0, 39)}…` : last;
+}
+
+function pushRecentAction(item, actionText) {
+  const txt = stripMarkdown(actionText, 56);
+  if (!txt) return false;
+  if (!Array.isArray(item.recentActions)) item.recentActions = [];
+  if (item.recentActions[0] === txt) return false;
+  item.recentActions = [txt, ...item.recentActions.filter((x) => x !== txt)].slice(0, MAX_RECENT_ACTIONS);
+  item.lastAction = txt;
+  return true;
+}
+
+function summarizeToolInput(tool, input) {
+  if (!input || typeof input !== 'object') return '';
+  const fileCandidates = [input.file_path, input.Path, input.path, input.TargetFile];
+  for (const f of fileCandidates) {
+    if (typeof f === 'string' && f.trim()) {
+      const base = path.basename(f.trim());
+      if (base) return stripMarkdown(base, 36);
+    }
+  }
+  const cmdCandidates = [
+    input.command,
+    input.CommandLine,
+    input.pattern,
+    input.query,
+    input.url,
+    input.toolSummary,
+    input.description,
+  ];
+  for (const c of cmdCandidates) {
+    if (typeof c === 'string' && c.trim()) {
+      return stripMarkdown(c, 36);
+    }
+  }
+  return '';
+}
+
+function resolveHostLabel(hostId) {
+  if (!hostId || hostId === 'local') return '';
+  if (hostId.startsWith('ssh:')) return hostId.slice(4);
+  if (hostId.startsWith('runtime:')) return '远程';
+  return hostId;
+}
+
+function sanitizeCfgToken(raw) {
+  return String(raw ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function isWorkingState(state) {
+  return state === 'working';
+}
+
+function isAttentionState(state) {
+  return state === 'blocked' || state === 'waiting';
+}
+
+function getTodayKey() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function loadDailyStats(statsPath) {
+  const today = getTodayKey();
+  const fresh = { date: today, startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
+  try {
+    if (fs.existsSync(statsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(statsPath, 'utf8'));
+      if (parsed && parsed.date === today) {
+        return {
+          date: today,
+          startedCount: Number(parsed.startedCount) || 0,
+          completedCount: Number(parsed.completedCount) || 0,
+          failedCount: Number(parsed.failedCount) || 0,
+          totalDurationMs: Number(parsed.totalDurationMs) || 0,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return fresh;
+}
+
+function saveDailyStats(statsPath, stats) {
+  try {
+    const dir = path.dirname(statsPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(statsPath, JSON.stringify(stats, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+function parseCfg(cfgPath) {
+  const defaults = {
+    Skin: 'orca',
+    CountStyle: 'A',
+    PanelTheme: 'orca',
+    PrivacyMode: '0',
+    AutoDndFullscreen: '1',
+    ManualDnd: '0',
+    StuckMinutes: '10',
+    AutoStart: '1',
+    AutoSwitch: '1',
+    MiniMode: '0',
+    MinDwellSeconds: '9',
+    FallbackPollSeconds: '60',
+    ShowStartToast: 'True',
+    ShowProgressToast: 'True',
+    ShowFinishToast: 'True',
+    ToastCooldownSeconds: '7',
+  };
+  const map = { ...defaults };
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const lines = fs.readFileSync(cfgPath, 'utf8').split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.trim();
+        const eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const k = line.slice(0, eq).trim();
+        const v = line.slice(eq + 1).trim();
+        if (k) map[k] = v;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
+function writeCfg(cfgPath, updates) {
+  if (!cfgPath || typeof cfgPath !== 'string' || !cfgPath.trim()) {
+    return null;
+  }
+  const current = parseCfg(cfgPath);
+  const merged = { ...current, ...updates };
+  const dir = path.dirname(cfgPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const lines = [];
+  for (const [rawK, rawV] of Object.entries(merged)) {
+    if (rawV === undefined || rawV === null) continue;
+    const k = sanitizeCfgToken(rawK).replace(/=/g, '');
+    const v = sanitizeCfgToken(rawV);
+    if (!k) continue;
+    lines.push(`${k}=${v}`);
+  }
+  const tmpPath = `${cfgPath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, `${lines.join('\r\n')}\r\n`, 'utf8');
+  fs.renameSync(tmpPath, cfgPath);
+  return merged;
+}
+
+function parseBool(v, fallback = false) {
+  if (typeof v === 'boolean') return v;
+  const s = String(v ?? '').trim().toLowerCase();
+  if (s === '1' || s === 'true') return true;
+  if (s === '0' || s === 'false') return false;
+  return fallback;
+}
+
+function resolveOrcaBin() {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidate = path.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe');
+  return fs.existsSync(candidate) ? candidate : 'orca.exe';
+}
+
+function queryPetProcessInfo(expectedExePath) {
+  return new Promise((resolve) => {
+    const exeNorm = expectedExePath ? path.resolve(expectedExePath).replace(/'/g, "''") : '';
+    const script = exeNorm
+      ? `$target = '${exeNorm}'.ToLowerInvariant(); $w = Get-CimInstance Win32_Process -Filter "Name='OrcaPet.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant() -eq $target } | Select-Object -First 1; if ($w) { $p = Get-Process -Id $w.ProcessId -ErrorAction SilentlyContinue; if ($p) { $ws = [Math]::Round($p.WorkingSet64 / 1MB, 1); Write-Output ($p.Id.ToString() + '|' + $ws.ToString('F1', [System.Globalization.CultureInfo]::InvariantCulture)) } else { Write-Output 'NONE' } } else { Write-Output 'NONE' }`
+      : "$p = Get-Process -Name 'OrcaPet' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($p) { $ws = [Math]::Round($p.WorkingSet64 / 1MB, 1); Write-Output ($p.Id.ToString() + '|' + $ws.ToString('F1', [System.Globalization.CultureInfo]::InvariantCulture)) } else { Write-Output 'NONE' }";
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-Command', script],
+      { windowsHide: true, timeout: 4000 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve({ running: false, pid: null, memoryMb: 0 });
+        const txt = stdout.trim();
+        if (!txt || txt === 'NONE') return resolve({ running: false, pid: null, memoryMb: 0 });
+        const parts = txt.split('|');
+        const pid = Number(parts[0]) || null;
+        const memoryMb = Number(parts[1]) || 0;
+        resolve({ running: Boolean(pid), pid, memoryMb });
+      },
+    );
+  });
+}
+
+function killPetProcess(targetPid, expectedExePath) {
+  return new Promise((resolve) => {
+    if (!expectedExePath) return resolve();
+    const safePath = path.resolve(String(expectedExePath)).replace(/'/g, "''");
+    const pidNum = Number(targetPid);
+    const script = Number.isInteger(pidNum) && pidNum > 0
+      ? `$target = '${safePath}'.ToLowerInvariant(); $w = Get-CimInstance Win32_Process -Filter "ProcessId=${pidNum}" -ErrorAction SilentlyContinue | Select-Object -First 1; if ($w -and $w.ExecutablePath -and $w.ExecutablePath.ToLowerInvariant() -eq $target) { Stop-Process -Id ${pidNum} -Force -ErrorAction SilentlyContinue }`
+      : `$target = '${safePath}'.ToLowerInvariant(); Get-CimInstance Win32_Process -Filter "Name='OrcaPet.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant() -eq $target } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-Command', script],
+      { windowsHide: true, timeout: 5000 },
+      () => resolve(),
+    );
+  });
+}
+
+function resolveContainedPng(folder, relName) {
+  if (!folder || typeof relName !== 'string' || !relName.trim()) return null;
+  const folderAbs = path.resolve(folder);
+  const fullAbs = path.resolve(folderAbs, relName.trim());
+  if (!fullAbs.toLowerCase().startsWith(folderAbs.toLowerCase() + path.sep)) return null;
+  if (!fullAbs.toLowerCase().endsWith('.png')) return null;
+  return fullAbs;
+}
+
+function queryBotItemsCli() {
+  return new Promise((resolve) => {
+    execFile(resolveOrcaBin(), ['bot', 'item', 'list', '--json'], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
+      if (err || !stdout) return resolve(null);
+      try {
+        const parsed = JSON.parse(stdout);
+        if (parsed && parsed.ok && parsed.result && Array.isArray(parsed.result.items)) {
+          return resolve(parsed.result.items);
+        }
+      } catch {
+        // ignore
+      }
+      return resolve(null);
+    });
+  });
+}
+
+function queryWorktreePsCli(extraArgs = []) {
+  return new Promise((resolve) => {
+    execFile(
+      resolveOrcaBin(),
+      ['worktree', 'ps', '--json', ...extraArgs],
+      { windowsHide: true, timeout: 6000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        try {
+          const parsed = JSON.parse(stdout);
+          if (parsed && parsed.ok && parsed.result && Array.isArray(parsed.result.worktrees)) {
+            return resolve(parsed.result.worktrees);
+          }
+        } catch {
+          // ignore
+        }
+        return resolve(null);
+      },
+    );
+  });
+}
+
+function normalizePetRoot(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  let p = raw.trim().replace(/^["']|["']$/g, '');
+  if (!p) return '';
+  p = path.resolve(p);
+  if (p.toLowerCase().endsWith(`${path.sep}orcapet.exe`)) {
+    p = path.dirname(p);
+  }
+  if (path.basename(p).toLowerCase() === 'bin') {
+    p = path.dirname(p);
+  }
+  return p;
+}
+
+function isAvaloniaPetRoot(rootDir) {
+  if (!rootDir) return false;
+  const binDir = path.join(rootDir, 'bin');
+  return fs.existsSync(path.join(binDir, 'OrcaPet.Core.dll'))
+    || fs.existsSync(path.join(binDir, 'Avalonia.Base.dll'));
+}
+
+function discoverRunningPetCandidates() {
+  return new Promise((resolve) => {
+    const script = "Get-CimInstance Win32_Process -Filter \"Name='OrcaPet.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath } | ForEach-Object { Write-Output ($_.ProcessId.ToString() + '|' + $_.ExecutablePath) }";
+    execFile('powershell.exe', ['-NoProfile', '-Command', script], { windowsHide: true, timeout: 4000 }, (err, stdout) => {
+      if (err || !stdout) return resolve([]);
+      const seen = new Set();
+      const list = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || !line.includes('|')) continue;
+        const idx = line.indexOf('|');
+        const pid = Number(line.slice(0, idx)) || null;
+        const exePath = line.slice(idx + 1).trim();
+        const root = normalizePetRoot(exePath);
+        if (!root) continue;
+        const key = root.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        list.push({
+          root,
+          exePath: path.resolve(exePath),
+          pid,
+          isAvalonia: isAvaloniaPetRoot(root),
+        });
+      }
+      resolve(list);
+    });
+  });
+}
+
+function getLocalOverridesPath(skinsDir) {
+  return path.join(skinsDir, 'local.overrides.json');
+}
+
+function loadLocalSkinOverrides(skinsDir) {
+  const map = {};
+  try {
+    const p = getLocalOverridesPath(skinsDir);
+    if (!fs.existsSync(p)) return map;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!SAFE_SKIN_ID_RE.test(k)) continue;
+        if (Array.isArray(v)) {
+          map[k] = v.map((x) => String(x ?? '').trim()).filter(Boolean);
+        } else if (typeof v === 'string') {
+          map[k] = v.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed local overrides
+  }
+  return map;
+}
+
+function saveLocalSkinOverrides(skinsDir, map) {
+  if (!fs.existsSync(skinsDir)) fs.mkdirSync(skinsDir, { recursive: true });
+  const target = getLocalOverridesPath(skinsDir);
+  const tmp = `${target}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(map, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, target);
+}
+
+function scanSkins(skinsDir) {
+  const list = [];
+  const overrides = loadLocalSkinOverrides(skinsDir);
+  try {
+    if (!fs.existsSync(skinsDir)) return list;
+    const entries = fs.readdirSync(skinsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of entries) {
+      const folder = path.join(skinsDir, d.name);
+      const jsonPath = path.join(folder, 'skin.json');
+      let meta = {};
+      if (fs.existsSync(jsonPath)) {
+        try {
+          meta = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+        } catch {
+          meta = {};
+        }
+      }
+      let thumbDataUrl = null;
+      const idleCandidate =
+        (meta.frames && Array.isArray(meta.frames.idle) && meta.frames.idle[0]) ||
+        (fs.existsSync(path.join(folder, 'idle_1.png')) ? 'idle_1.png' : null) ||
+        (fs.existsSync(path.join(folder, 'idle.png')) ? 'idle.png' : null);
+      if (idleCandidate) {
+        const pngPath = resolveContainedPng(folder, idleCandidate);
+        try {
+          if (pngPath && fs.existsSync(pngPath)) {
+            const buf = fs.readFileSync(pngPath);
+            if (buf.length <= 200 * 1024) {
+              thumbDataUrl = `data:image/png;base64,${buf.toString('base64')}`;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Priority: local.overrides.json > skin.json default
+      const hasOverride = Object.prototype.hasOwnProperty.call(overrides, d.name);
+      const forRaw = hasOverride ? overrides[d.name] : meta.for;
+      const forText = Array.isArray(forRaw) ? forRaw.join(', ') : typeof forRaw === 'string' ? forRaw : '';
+      list.push({
+        id: d.name,
+        displayName: meta.displayName || meta.name || d.name,
+        builtin: meta.builtin || (d.name === 'mikan' ? 'cat' : d.name === 'wisp' ? 'wisp' : 'orca'),
+        forText,
+        hasLocalOverride: hasOverride,
+        thumbDataUrl,
+      });
+    }
+  } catch {
+    // ignore
+  }
+  return list;
+}
+
+function findLatestCrashLog(logsDir) {
+  try {
+    if (!fs.existsSync(logsDir)) return null;
+    const files = fs
+      .readdirSync(logsDir)
+      .filter((f) => f.startsWith('crash-') && f.endsWith('.log'))
+      .sort()
+      .reverse();
+    return files.length > 0 ? path.join(logsDir, files[0]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export default async function activate(orca) {
+  let configuredPetRoot = '';
+  let resolvedPetRoot = '';
+  let petRootSource = 'unresolved';
+  /** @type {Array<{ root: string; exePath: string; pid: number | null; isAvalonia: boolean }>} */
+  let discoveredCandidates = [];
+  let configuredStateFilePath = '';
+  let stateFilePath = '';
+  /** @type {string[]} */
+  let remoteEnvironments = [];
+  let totalWorktrees = 0;
+  let eventSeq = 0;
+  let lastEvent = null;
+  let flushTimer = null;
+  let restartTimer = null;
+  let attentionTimer = null;
+  let activeProgressTimer = null;
+  let remotePollTimer = null;
+  let remoteFailStreak = 0;
+  let disposed = false;
+
+  /** @type {Map<string, number>} */
+  const remoteLastSuccessAt = new Map();
+  /** @type {Set<string>} */
+  const remoteOfflineSet = new Set();
+
+  let attentionState = {
+    needsYou: [],
+    unreadCount: 0,
+    permissionItems: [],
+  };
+  let lastItemsSyncAt = 0;
+
+  let petChild = null;
+  let userRequestedStop = false;
+  let crashCircuitOpen = false;
+  /** @type {number[]} */
+  let crashTimestamps = [];
+
+  /** @type {Map<string, { id: string; name: string; path: string; kind: string; hostId: string; hostLabel: string; unread: boolean }>} */
+  const workspacesById = new Map();
+  /** @type {Map<string, any>} */
+  const activeItems = new Map();
+  /** @type {Map<string, any>} */
+  const remoteActiveItems = new Map();
+  /** @type {Array<{ id: string; workspaceName: string; agentType: string; worktreeId: string; errorSummary: string; hostLabel: string; at: number }>} */
+  let failedItems = [];
+  /** @type {Map<string, { agentType: string; title: string }>} */
+  const agentMetaCache = new Map();
+  /** @type {Map<string, { tool: string; at: number }>} */
+  const lastProgressByKey = new Map();
+
+  function getProjectRoot() {
+    return resolvedPetRoot;
+  }
+  function getBinDir() {
+    return resolvedPetRoot ? path.join(resolvedPetRoot, 'bin') : '';
+  }
+  function getPetExePath() {
+    const binDir = getBinDir();
+    if (!binDir) return null;
+    const candidate = path.resolve(binDir, 'OrcaPet.exe');
+    const expectedDir = path.resolve(binDir);
+    if (!candidate.toLowerCase().startsWith(expectedDir.toLowerCase() + path.sep)) {
+      return null;
+    }
+    return candidate;
+  }
+  function getCfgPath() {
+    const binDir = getBinDir();
+    return binDir ? path.join(binDir, 'orca-pet.cfg') : '';
+  }
+  function getSkinsDir() {
+    const binDir = getBinDir();
+    return binDir ? path.join(binDir, 'skins') : '';
+  }
+  function getLogsDir() {
+    return resolvedPetRoot ? path.join(resolvedPetRoot, 'logs') : '';
+  }
+  function getDailyStatsPath() {
+    return resolvedPetRoot ? path.join(resolvedPetRoot, 'daily-stats.json') : '';
+  }
+
+  let dailyStats = { date: getTodayKey(), startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
+
+  function ensureTodayStats() {
+    const today = getTodayKey();
+    if (dailyStats.date !== today) {
+      dailyStats = { date: today, startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
+      const statsPath = getDailyStatsPath();
+      if (statsPath) saveDailyStats(statsPath, dailyStats);
+    }
+  }
+
+  function recordFailedItem(item, summary) {
+    const errText = stripMarkdown(summary || '执行出错，请查看', 64);
+    const entry = {
+      id: `${item.id}:${Date.now()}`,
+      workspaceName: item.workspaceName || 'Orca',
+      agentType: item.agentType || 'agent',
+      worktreeId: item.worktreeId || '',
+      errorSummary: errText,
+      hostLabel: item.hostLabel || '',
+      at: Date.now(),
+    };
+    failedItems = [entry, ...failedItems.filter((f) => f.worktreeId !== entry.worktreeId)].slice(0, 3);
+  }
+
+  function ensureActiveProgressLoop() {
+    if (disposed) return;
+    if (activeItems.size > 0 && !activeProgressTimer) {
+      // Only runs while at least 1 task is active; stops immediately when idle (0% idle CPU)
+      activeProgressTimer = setInterval(() => {
+        if (disposed || activeItems.size === 0) {
+          stopActiveProgressLoop();
+          return;
+        }
+        void pollActiveTaskProgress();
+      }, SUMMARY_POLL_INTERVAL_MS);
+    } else if (activeItems.size === 0 && activeProgressTimer) {
+      stopActiveProgressLoop();
+    }
+  }
+
+  function stopActiveProgressLoop() {
+    if (activeProgressTimer) {
+      clearInterval(activeProgressTimer);
+      activeProgressTimer = null;
+    }
+  }
+
+  // Fallback progress driver for structured chat agents where agent.tool.before does not fire
+  async function pollActiveTaskProgress() {
+    if (disposed || activeItems.size === 0) return;
+    try {
+      const worktrees = await queryWorktreePsCli();
+      if (!worktrees) return;
+      const now = Date.now();
+      let changed = false;
+
+      for (const wt of worktrees) {
+        if (!wt || !Array.isArray(wt.agents)) continue;
+        for (const ag of wt.agents) {
+          if (!ag || !isWorkingState(ag.state)) continue;
+          const candidates = [ag.terminalId, ag.paneKey, ag.orcaSessionId, ag.sessionId].filter(Boolean);
+          let live = null;
+          for (const k of candidates) {
+            if (activeItems.has(k)) {
+              live = activeItems.get(k);
+              break;
+            }
+          }
+          if (!live) continue;
+
+          let actionStr = '';
+          if (ag.toolName) {
+            const arg = typeof ag.toolInput === 'string' ? stripMarkdown(ag.toolInput, 36) : '';
+            actionStr = arg ? `${ag.toolName} · ${arg}` : ag.toolName;
+            live.toolName = ag.toolName;
+          } else if (ag.lastAssistantMessage) {
+            actionStr = summarizeLastLine(ag.lastAssistantMessage);
+          }
+
+          if (actionStr && pushRecentAction(live, actionStr)) {
+            live.updatedAt = now;
+            live.lastActivityAt = now;
+            recordEvent('progress', live, actionStr);
+            changed = true;
+          }
+        }
+      }
+      if (changed) scheduleFlush(80);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async function notifyUser(title, body) {
+    try {
+      await orca.host.call('notifications.show', { title, body });
+    } catch {
+      orca.log(`[pet-state-bridge] notify: ${title} - ${body}`);
+    }
+  }
+
+  async function launchPet(reason) {
+    if (disposed) return { started: false, reason: 'disposed' };
+    const exe = getPetExePath();
+    if (!exe || !fs.existsSync(exe)) {
+      orca.log(`[pet-state-bridge] OrcaPet.exe not found under plugin project bin/`);
+      return { started: false, reason: 'exe_missing' };
+    }
+
+    const existing = await queryPetProcessInfo(exe);
+    if (existing.running) {
+      return { started: true, alreadyRunning: true, pid: existing.pid };
+    }
+
+    userRequestedStop = false;
+    try {
+      const child = spawn(exe, [], {
+        cwd: getBinDir(),
+        detached: false,
+        windowsHide: false,
+        stdio: 'ignore',
+      });
+      petChild = child;
+      orca.log(`[pet-state-bridge] launched OrcaPet.exe (${reason}) pid=${child.pid}`);
+
+      child.on('exit', async (code) => {
+        if (petChild === child) petChild = null;
+        if (disposed) return;
+
+        if (userRequestedStop || code === 0) {
+          orca.log(`[pet-state-bridge] OrcaPet exited normally (code=${code}), not restarting.`);
+          return;
+        }
+
+        const now = Date.now();
+        crashTimestamps = crashTimestamps.filter((ts) => now - ts <= CRASH_WINDOW_MS);
+        crashTimestamps.push(now);
+
+        if (crashTimestamps.length > MAX_CRASHES_IN_WINDOW) {
+          crashCircuitOpen = true;
+          const latestLog = findLatestCrashLog(getLogsDir()) || getLogsDir();
+          orca.log(`[pet-state-bridge] crash limit reached (${crashTimestamps.length} in 10m), stopping auto-restart.`);
+          await notifyUser(
+            'Orca Pet 异常退出过多',
+            `10 分钟内异常退出超过 ${MAX_CRASHES_IN_WINDOW} 次，已停止自动重启。日志：${latestLog}`,
+          );
+          return;
+        }
+
+        orca.log(`[pet-state-bridge] OrcaPet crashed (code=${code}), restarting in 2s (${crashTimestamps.length}/${MAX_CRASHES_IN_WINDOW})...`);
+        if (restartTimer) clearTimeout(restartTimer);
+        restartTimer = setTimeout(() => {
+          restartTimer = null;
+          if (!disposed && !userRequestedStop) {
+            void launchPet('crash-recovery');
+          }
+        }, 2000);
+      });
+
+      return { started: true, pid: child.pid };
+    } catch (err) {
+      orca.log(`[pet-state-bridge] spawn OrcaPet failed: ${err && err.message ? err.message : String(err)}`);
+      return { started: false, reason: String(err) };
+    }
+  }
+
+  async function stopPetByUser() {
+    userRequestedStop = true;
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    let pid = petChild && petChild.pid ? petChild.pid : null;
+    if (!pid) {
+      const info = await queryPetProcessInfo(getPetExePath());
+      if (info && info.pid) pid = info.pid;
+    }
+    await killPetProcess(pid, getPetExePath());
+    petChild = null;
+    return { stopped: true };
+  }
+
+  async function resolvePaths(preferDiscovery = true) {
+    let nextRoot = '';
+    let source = 'unresolved';
+    discoveredCandidates = [];
+
+    if (configuredPetRoot) {
+      const candidate = normalizePetRoot(configuredPetRoot);
+      if (candidate && fs.existsSync(path.join(candidate, 'bin', 'OrcaPet.exe'))) {
+        nextRoot = candidate;
+        source = 'setting';
+      }
+    } else if (preferDiscovery) {
+      const candidates = await discoverRunningPetCandidates();
+      discoveredCandidates = candidates;
+      if (candidates.length === 1) {
+        nextRoot = candidates[0].root;
+        source = 'running-process';
+      } else if (candidates.length > 1) {
+        const avaloniaOnly = candidates.filter((c) => c.isAvalonia);
+        if (avaloniaOnly.length === 1) {
+          nextRoot = avaloniaOnly[0].root;
+          source = 'running-process-avalonia';
+        } else {
+          // Multiple ambiguous candidates: let panel user choose explicitly
+          source = 'multiple-candidates';
+        }
+      }
+    }
+
+    if (!nextRoot && source !== 'multiple-candidates' && fs.existsSync(path.join(DEFAULT_PROJECT_ROOT, 'bin', 'OrcaPet.exe'))) {
+      nextRoot = DEFAULT_PROJECT_ROOT;
+      source = 'sibling-repo';
+    }
+
+    resolvedPetRoot = nextRoot;
+    petRootSource = source;
+
+    if (configuredStateFilePath) {
+      stateFilePath = path.resolve(configuredStateFilePath);
+    } else if (resolvedPetRoot) {
+      stateFilePath = path.join(resolvedPetRoot, 'state.json');
+    } else {
+      stateFilePath = '';
+    }
+
+    const statsPath = getDailyStatsPath();
+    if (statsPath) {
+      dailyStats = loadDailyStats(statsPath);
+    }
+  }
+
+  async function loadSettings() {
+    try {
+      const res = await orca.settings.get();
+      configuredPetRoot = res && typeof res.petRoot === 'string' ? res.petRoot.trim() : '';
+      configuredStateFilePath = res && typeof res.stateFilePath === 'string' ? res.stateFilePath.trim() : '';
+      const rawEnvs = res && typeof res.remoteEnvironments === 'string' ? res.remoteEnvironments : '';
+      remoteEnvironments = rawEnvs
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter((s) => SAFE_ENV_NAME_RE.test(s));
+    } catch {
+      configuredPetRoot = '';
+      configuredStateFilePath = '';
+      remoteEnvironments = [];
+    }
+    await resolvePaths(true);
+  }
+
+  function writeStateAtomic() {
+    if (disposed || !stateFilePath) return;
+    ensureTodayStats();
+    try {
+      const dir = path.dirname(stateFilePath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const list = [...activeItems.values(), ...remoteActiveItems.values()].sort(
+        (a, b) => (b.startedAt || b.updatedAt || 0) - (a.startedAt || a.updatedAt || 0),
+      );
+      // Prune failed items older than 30 min
+      const cutoff = Date.now() - 30 * 60 * 1000;
+      failedItems = failedItems.filter((f) => f.at >= cutoff);
+
+      const payload = {
+        version: 4,
+        source: 'orca-plugin',
+        updatedAt: Date.now(),
+        totalWorktrees,
+        activeItems: list,
+        failedItems,
+        remoteOffline: Array.from(remoteOfflineSet),
+        lastEvent,
+        attention: attentionState,
+        dailyReport: dailyStats,
+      };
+      const tmpPath = `${stateFilePath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+      fs.renameSync(tmpPath, stateFilePath);
+    } catch (err) {
+      orca.log(`[pet-state-bridge] write state failed: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+
+  function scheduleFlush(delayMs = 120) {
+    if (disposed) return;
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      writeStateAtomic();
+    }, delayMs);
+  }
+
+  function resolveWorkspaceInfo(wsId, fallbackName) {
+    if (wsId && workspacesById.has(wsId)) {
+      return workspacesById.get(wsId);
+    }
+    return {
+      id: wsId || '',
+      name: fallbackName || 'Orca 工作区',
+      hostId: 'local',
+      hostLabel: '',
+      unread: false,
+    };
+  }
+
+  async function refreshWorkspaces() {
+    try {
+      const res = await orca.host.call('workspace.list', { includeStatus: true });
+      if (!res || !Array.isArray(res.workspaces)) {
+        orca.log('[pet-state-bridge] workspace.list returned invalid payload, skipping reconcile.');
+        return null;
+      }
+      const list = res.workspaces;
+      totalWorktrees = list.length;
+      workspacesById.clear();
+      let unreadCount = 0;
+      const permissionItems = [];
+
+      for (const ws of list) {
+        if (!ws || !ws.id) continue;
+        const wsName = ws.name || ws.project || path.basename(ws.path || '') || '未命名工作区';
+        const hostId = ws.hostId || 'local';
+        const hostLabel = resolveHostLabel(hostId);
+        const unread = Boolean(ws.status && ws.status.unread);
+        workspacesById.set(ws.id, {
+          id: ws.id,
+          name: wsName,
+          path: ws.path || '',
+          kind: ws.kind || 'worktree',
+          hostId,
+          hostLabel,
+          unread,
+        });
+        if (ws.status) {
+          if (unread) unreadCount += 1;
+          if (ws.status.state === 'permission') {
+            permissionItems.push({ workspaceId: ws.id, workspaceName: wsName, agentType: 'agent', hostLabel });
+          }
+        }
+      }
+
+      // Update unread & hostLabel on live active items
+      for (const item of activeItems.values()) {
+        if (item.worktreeId && workspacesById.has(item.worktreeId)) {
+          const info = workspacesById.get(item.worktreeId);
+          item.hasUnread = info.unread;
+          item.hostId = info.hostId;
+          item.hostLabel = info.hostLabel;
+        }
+      }
+
+      attentionState.unreadCount = unreadCount;
+      attentionState.permissionItems = permissionItems;
+      return list;
+    } catch (err) {
+      orca.log(`[pet-state-bridge] workspace.list failed: ${err && err.message ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  async function syncWorkspaceAgents(ws) {
+    if (!ws || !ws.id) return;
+    const wsInfo = resolveWorkspaceInfo(ws.id, ws.name);
+    try {
+      const res = await orca.host.call('agents.list', { workspaceId: ws.id });
+      const agents = res && Array.isArray(res.agents) ? res.agents : [];
+      let addedAny = false;
+      const liveKeysInWs = new Set();
+      for (let idx = 0; idx < agents.length; idx += 1) {
+        const ag = agents[idx];
+        if (!ag) continue;
+        // Prefer stable terminalId/paneKey first so progress polling and active map share the same key
+        const key = ag.terminalId || ag.paneKey || ag.sessionId || ag.orcaSessionId || `${ws.id}:idx:${idx}`;
+        const agentType = ag.agent || 'agent';
+        const title = stripMarkdown((ag.task && ag.task.title) || ag.title || '', 64);
+        agentMetaCache.set(key, { agentType, title });
+        if (ag.terminalId) agentMetaCache.set(ag.terminalId, { agentType, title });
+
+        if (isWorkingState(ag.state)) {
+          addedAny = true;
+          liveKeysInWs.add(key);
+          const prev = activeItems.get(key);
+          const started = (prev && prev.startedAt) || ag.stateStartedAt || Date.now();
+          const newItem = {
+            id: key,
+            workspaceName: wsInfo.name,
+            botName: wsInfo.name,
+            hostId: wsInfo.hostId,
+            hostLabel: wsInfo.hostLabel,
+            hasUnread: wsInfo.unread,
+            agentType,
+            state: ag.state,
+            title,
+            toolName: (prev && prev.toolName) || '',
+            lastAction: (prev && prev.lastAction) || '',
+            recentActions: prev && Array.isArray(prev.recentActions) ? [...prev.recentActions] : [],
+            worktreeId: ws.id,
+            startedAt: started,
+            updatedAt: (prev && prev.updatedAt) || started,
+            lastActivityAt: (prev && prev.lastActivityAt) || started,
+          };
+          if (newItem.recentActions.length === 0 && title) pushRecentAction(newItem, title);
+          activeItems.set(key, newItem);
+        }
+      }
+      // Reconcile: remove stale local items in this workspace that are no longer working
+      for (const [k, existing] of Array.from(activeItems.entries())) {
+        if (existing.worktreeId === ws.id && !liveKeysInWs.has(k) && !k.startsWith('remote:')) {
+          activeItems.delete(k);
+        }
+      }
+      // Remote machine fallback: if workspace.list reports status.state === 'working' on remote host but agents.list didn't return rows
+      if (!addedAny && ws.status && ws.status.state === 'working' && wsInfo.hostLabel) {
+        const key = `remote:${ws.id}`;
+        const now = (ws.status && ws.status.lastActivityAt) || Date.now();
+        activeItems.set(key, {
+          id: key,
+          workspaceName: wsInfo.name,
+          botName: wsInfo.name,
+          hostId: wsInfo.hostId,
+          hostLabel: wsInfo.hostLabel,
+          hasUnread: wsInfo.unread,
+          agentType: 'remote',
+          state: 'working',
+          title: '远端工作区运行中',
+          toolName: '',
+          lastAction: '远端工作区运行中',
+          recentActions: ['远端工作区运行中'],
+          worktreeId: ws.id,
+          startedAt: now,
+          updatedAt: now,
+          lastActivityAt: now,
+        });
+      }
+    } catch {
+      // ignore closed workspace
+    }
+  }
+
+  async function refreshBotItems(force = false) {
+    const now = Date.now();
+    if (!force && now - lastItemsSyncAt < 25000) return;
+    lastItemsSyncAt = now;
+    try {
+      const items = await queryBotItemsCli();
+      if (!items) return;
+      const needsYou = [];
+      for (const it of items) {
+        if (!it) continue;
+        const st = String(it.status || '').toLowerCase();
+        if (st === 'needs_you' || st === 'needs-you') {
+          needsYou.push({
+            id: `item:${it.number || it.uid}:v${it.version || 1}`,
+            number: it.number || 0,
+            title: stripMarkdown(it.title || '待处理事项', 48),
+            status: st,
+          });
+        }
+      }
+      attentionState.needsYou = needsYou;
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async function pollRemoteEnvironments() {
+    if (disposed || remoteEnvironments.length === 0) return;
+    let anySuccess = false;
+    let changed = false;
+    const now = Date.now();
+
+    for (const envName of remoteEnvironments) {
+      const worktrees = await queryWorktreePsCli(['--environment', envName, '--since', '1d']);
+      if (!worktrees) {
+        // Remote unreachable: purge stale ghost tasks after REMOTE_STALE_MS and mark offline
+        const lastOk = remoteLastSuccessAt.get(envName) || 0;
+        const prefix = `remote:${envName}:`;
+        if (lastOk === 0 || now - lastOk >= REMOTE_STALE_MS) {
+          let purged = 0;
+          for (const k of Array.from(remoteActiveItems.keys())) {
+            if (k.startsWith(prefix)) {
+              remoteActiveItems.delete(k);
+              purged += 1;
+            }
+          }
+          if (!remoteOfflineSet.has(envName)) {
+            remoteOfflineSet.add(envName);
+            changed = true;
+          }
+          if (purged > 0) {
+            orca.log(`[pet-state-bridge] remote ${envName} unreachable >3m, cleared ${purged} ghost task(s).`);
+            changed = true;
+          }
+        }
+        continue;
+      }
+
+      anySuccess = true;
+      remoteLastSuccessAt.set(envName, now);
+      if (remoteOfflineSet.delete(envName)) changed = true;
+      const seenKeys = new Set();
+
+      for (const wt of worktrees) {
+        if (!wt) continue;
+        const wsName = wt.displayName || wt.bot || wt.repo || '远程工作区';
+        const botName = wt.bot || wsName;
+        const wtId = wt.worktreeId || '';
+        const wtUnread = Boolean(wt.unread);
+
+        let hasActiveAgent = false;
+        if (Array.isArray(wt.agents)) {
+          for (const ag of wt.agents) {
+            if (!ag || !isWorkingState(ag.state)) continue;
+            hasActiveAgent = true;
+            const rawId = ag.terminalId || ag.paneKey || ag.orcaSessionId || ag.sessionId || `${wtId}:agent`;
+            const key = `remote:${envName}:${rawId}`;
+            seenKeys.add(key);
+
+            const prev = remoteActiveItems.get(key);
+            const startedAt = (prev && prev.startedAt) || ag.stateStartedAt || (ag.mainAgent && ag.mainAgent.stateStartedAt) || now;
+            const updatedAt = ag.updatedAt || now;
+            const title = stripMarkdown(ag.taskTitle || ag.displayName || ag.conversationName || '', 64);
+
+            let actionStr = '';
+            if (ag.toolName) {
+              const arg = typeof ag.toolInput === 'string' ? stripMarkdown(ag.toolInput, 36) : '';
+              actionStr = arg ? `${ag.toolName} · ${arg}` : ag.toolName;
+            } else if (ag.lastAssistantMessage) {
+              actionStr = summarizeLastLine(ag.lastAssistantMessage);
+            } else if (title) {
+              actionStr = title;
+            }
+
+            const item = {
+              id: key,
+              workspaceName: wsName,
+              botName,
+              hostId: envName,
+              hostLabel: envName,
+              hasUnread: wtUnread || Boolean(ag.activity && ag.activity.unread),
+              agentType: ag.agentType || ag.agent || 'agent',
+              state: ag.state,
+              title,
+              toolName: ag.toolName || '',
+              lastAction: (prev && prev.lastAction) || '',
+              recentActions: prev && Array.isArray(prev.recentActions) ? [...prev.recentActions] : [],
+              worktreeId: wtId,
+              startedAt,
+              updatedAt,
+              lastActivityAt: updatedAt,
+            };
+
+            const actionUpdated = actionStr ? pushRecentAction(item, actionStr) : false;
+            remoteActiveItems.set(key, item);
+
+            if (!prev) {
+              ensureTodayStats();
+              dailyStats.startedCount += 1;
+              saveDailyStats(getDailyStatsPath(), dailyStats);
+              recordEvent('started', item, actionStr || title);
+              changed = true;
+            } else if (actionUpdated) {
+              recordEvent('progress', item, actionStr);
+              changed = true;
+            } else if (prev.hasUnread !== item.hasUnread) {
+              changed = true;
+            }
+          }
+        }
+
+        if (!hasActiveAgent && isWorkingState(wt.status)) {
+          const key = `remote:${envName}:wt:${wtId}`;
+          seenKeys.add(key);
+          const prev = remoteActiveItems.get(key);
+          if (!prev) {
+            const startedAt = wt.lastActivityAt || now;
+            const item = {
+              id: key,
+              workspaceName: wsName,
+              botName,
+              hostId: envName,
+              hostLabel: envName,
+              hasUnread: wtUnread,
+              agentType: 'remote',
+              state: 'working',
+              title: '远端工作区运行中',
+              toolName: '',
+              lastAction: '远端工作区运行中',
+              recentActions: ['远端工作区运行中'],
+              worktreeId: wtId,
+              startedAt,
+              updatedAt: startedAt,
+              lastActivityAt: startedAt,
+            };
+            remoteActiveItems.set(key, item);
+            recordEvent('started', item, '远端工作区运行中');
+            changed = true;
+          }
+        }
+      }
+
+      // Remove remote items that finished
+      const prefix = `remote:${envName}:`;
+      for (const [k, prev] of Array.from(remoteActiveItems.entries())) {
+        if (k.startsWith(prefix) && !seenKeys.has(k)) {
+          remoteActiveItems.delete(k);
+          ensureTodayStats();
+          dailyStats.completedCount += 1;
+          dailyStats.totalDurationMs += Math.max(0, now - (prev.startedAt || now));
+          saveDailyStats(getDailyStatsPath(), dailyStats);
+          recordEvent('finished', prev, prev.title || '');
+          changed = true;
+        }
+      }
+    }
+
+    if (anySuccess) {
+      remoteFailStreak = 0;
+    } else {
+      remoteFailStreak = Math.min(remoteFailStreak + 1, 4);
+    }
+
+    if (changed) {
+      writeStateAtomic();
+    }
+  }
+
+  function scheduleRemotePoll() {
+    if (disposed) return;
+    if (remotePollTimer) clearTimeout(remotePollTimer);
+    let delayMs;
+    if (remoteFailStreak > 0) {
+      delayMs = Math.min(REMOTE_MAX_BACKOFF_MS, REMOTE_IDLE_POLL_MS * Math.pow(2, remoteFailStreak - 1));
+    } else {
+      delayMs = remoteActiveItems.size > 0 ? REMOTE_ACTIVE_POLL_MS : REMOTE_IDLE_POLL_MS;
+    }
+    remotePollTimer = setTimeout(async () => {
+      if (disposed) return;
+      try {
+        await pollRemoteEnvironments();
+      } finally {
+        scheduleRemotePoll();
+      }
+    }, delayMs);
+  }
+
+  async function initialSync() {
+    const workspaces = await refreshWorkspaces();
+    if (Array.isArray(workspaces)) {
+      const workingWorkspaces = workspaces.filter(
+        (ws) => ws && ws.id && ws.status && (ws.status.state === 'working' || ws.status.state === 'permission'),
+      );
+      for (const ws of workingWorkspaces) {
+        await syncWorkspaceAgents(ws);
+      }
+    }
+    await refreshBotItems(true);
+    await pollRemoteEnvironments();
+    ensureActiveProgressLoop();
+    writeStateAtomic();
+    orca.log(`[pet-state-bridge] ready -> ${stateFilePath} (${activeItems.size} local + ${remoteActiveItems.size} remote active / ${totalWorktrees} workspaces / ${attentionState.needsYou.length} needs-you)`);
+  }
+
+  function recordEvent(type, item, detail) {
+    eventSeq += 1;
+    lastEvent = {
+      id: `evt_${Date.now()}_${eventSeq}`,
+      type,
+      workspaceName: item.workspaceName,
+      agentType: item.agentType,
+      toolName: item.toolName || '',
+      worktreeId: item.worktreeId || '',
+      hostLabel: item.hostLabel || '',
+      title: stripMarkdown(detail || item.lastAction || item.title || '', 64),
+      at: Date.now(),
+    };
+  }
+
+  function findActiveItemByTerminalOrWorkspace(terminalId, workspaceId) {
+    if (terminalId && activeItems.has(terminalId)) return activeItems.get(terminalId);
+    for (const item of activeItems.values()) {
+      if (terminalId && item.id === terminalId) return item;
+      if (workspaceId && item.worktreeId === workspaceId) return item;
+    }
+    return null;
+  }
+
+  await loadSettings();
+
+  const disposables = [];
+
+  if (orca.panels && typeof orca.panels.handle === 'function') {
+    orca.panels.handle('pet.getState', async () => {
+      if (!resolvedPetRoot) {
+        await resolvePaths(true);
+      }
+      ensureTodayStats();
+      const cfgPath = getCfgPath();
+      const cfg = cfgPath ? parseCfg(cfgPath) : parseCfg('');
+      const proc = getPetExePath() ? await queryPetProcessInfo(getPetExePath()) : { running: false, pid: null, memoryMb: 0 };
+      const skins = getSkinsDir() ? scanSkins(getSkinsDir()) : [];
+      const latestCrash = getLogsDir() ? findLatestCrashLog(getLogsDir()) : null;
+      const defaultStateForRoot = resolvedPetRoot ? path.join(resolvedPetRoot, 'state.json') : '';
+      const petStatePath = cfg.StateFilePath && cfg.StateFilePath.trim()
+        ? path.resolve(cfg.StateFilePath.trim())
+        : (defaultStateForRoot ? path.resolve(defaultStateForRoot) : '');
+      const pluginStatePath = stateFilePath ? path.resolve(stateFilePath) : '';
+      const statePathMismatch = Boolean(
+        !resolvedPetRoot || (petStatePath && pluginStatePath && petStatePath.toLowerCase() !== pluginStatePath.toLowerCase()),
+      )
+        ? { pluginPath: pluginStatePath || '(未定位)', petPath: petStatePath || '(未定位)' }
+        : null;
+
+      return {
+        cfg: {
+          skinId: cfg.Skin || 'orca',
+          countStyle: (cfg.CountStyle || 'A').toUpperCase(),
+          panelTheme: (cfg.PanelTheme || 'orca').toLowerCase(),
+          privacyMode: parseBool(cfg.PrivacyMode, false),
+          autoDndFullscreen: parseBool(cfg.AutoDndFullscreen, true),
+          manualDnd: parseBool(cfg.ManualDnd, false),
+          stuckMinutes: Number(cfg.StuckMinutes) || 10,
+          autoStart: parseBool(cfg.AutoStart, true),
+          autoSwitch: parseBool(cfg.AutoSwitch, true),
+          miniMode: parseBool(cfg.MiniMode, false),
+          minDwellSeconds: Number(cfg.MinDwellSeconds) || 9,
+          fallbackPollSeconds: Number(cfg.FallbackPollSeconds) || 60,
+          showStartToast: parseBool(cfg.ShowStartToast, true),
+          showProgressToast: parseBool(cfg.ShowProgressToast, true),
+          showFinishToast: parseBool(cfg.ShowFinishToast, true),
+        },
+        paths: {
+          petRoot: resolvedPetRoot || configuredPetRoot || '',
+          petRootSource,
+          candidates: discoveredCandidates,
+          stateFilePath: pluginStatePath,
+          petStatePath,
+          cfgPath,
+          isAligned: Boolean(resolvedPetRoot && !statePathMismatch),
+        },
+        skins,
+        process: proc,
+        dailyReport: dailyStats,
+        statePathMismatch,
+        crashCircuitOpen,
+        latestCrash,
+      };
+    });
+
+    orca.panels.handle('pet.alignPaths', async (input) => {
+      const data = input && typeof input === 'object' ? input : {};
+      const inputRoot = typeof data.petRoot === 'string' ? data.petRoot.trim() : '';
+      const inputState = typeof data.stateFilePath === 'string' ? data.stateFilePath.trim() : '';
+
+      const prevConfiguredRoot = configuredPetRoot;
+      const prevConfiguredState = configuredStateFilePath;
+
+      if (inputRoot) {
+        const normalized = normalizePetRoot(inputRoot);
+        const expectedExe = path.join(normalized, 'bin', 'OrcaPet.exe');
+        if (!fs.existsSync(expectedExe)) {
+          return {
+            ok: false,
+            error: `目标目录下未找到 bin\\OrcaPet.exe：${expectedExe}`,
+          };
+        }
+        configuredPetRoot = normalized;
+      } else {
+        configuredPetRoot = '';
+      }
+
+      configuredStateFilePath = inputState ? path.resolve(inputState) : '';
+      await resolvePaths(true);
+
+      if (!resolvedPetRoot || !fs.existsSync(path.join(resolvedPetRoot, 'bin', 'OrcaPet.exe'))) {
+        configuredPetRoot = prevConfiguredRoot;
+        configuredStateFilePath = prevConfiguredState;
+        await resolvePaths(false);
+        return {
+          ok: false,
+          candidates: discoveredCandidates,
+          error: discoveredCandidates.length > 1
+            ? '检测到多个运行中的宠物实例，请在下方候选列表中点击选择目标目录。'
+            : '未能定位有效的宠物目录（需包含 bin\\OrcaPet.exe），请填写正确目录后重试。',
+        };
+      }
+
+      if (orca.settings && typeof orca.settings.set === 'function') {
+        try {
+          await orca.settings.set({
+            petRoot: resolvedPetRoot,
+            stateFilePath: configuredStateFilePath || '',
+          });
+        } catch {
+          // some Orca versions may restrict settings.set; still align cfg & runtime paths
+        }
+      }
+
+      const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
+      const cfgStateVal = path.resolve(stateFilePath).toLowerCase() === defaultForRoot.toLowerCase()
+        ? ''
+        : stateFilePath;
+      writeCfg(getCfgPath(), { StateFilePath: cfgStateVal });
+      writeStateAtomic();
+
+      return {
+        ok: true,
+        petRoot: resolvedPetRoot,
+        stateFilePath,
+        cfgPath: getCfgPath(),
+        message: `已对齐到 ${resolvedPetRoot}（cfg 与 state.json 一致）`,
+      };
+    });
+
+    orca.panels.handle('pet.saveSettings', async (input) => {
+      const data = input && typeof input === 'object' ? input : {};
+      const updates = {};
+      if (typeof data.skinId === 'string' && SAFE_SKIN_ID_RE.test(data.skinId.trim())) {
+        updates.Skin = data.skinId.trim();
+      }
+      if (typeof data.countStyle === 'string') {
+        const cs = data.countStyle.trim().toUpperCase();
+        if (cs === 'A' || cs === 'B' || cs === 'C') updates.CountStyle = cs;
+      }
+      if (typeof data.panelTheme === 'string') {
+        const pt = data.panelTheme.trim().toLowerCase();
+        if (pt === 'orca' || pt === 'light' || pt === 'dark') updates.PanelTheme = pt;
+      }
+      if (typeof data.privacyMode === 'boolean') updates.PrivacyMode = data.privacyMode ? '1' : '0';
+      if (typeof data.autoDndFullscreen === 'boolean') updates.AutoDndFullscreen = data.autoDndFullscreen ? '1' : '0';
+      if (typeof data.manualDnd === 'boolean') updates.ManualDnd = data.manualDnd ? '1' : '0';
+      if (Number.isFinite(Number(data.stuckMinutes))) {
+        updates.StuckMinutes = String(Math.max(0, Math.min(60, Math.round(Number(data.stuckMinutes)))));
+      }
+      if (typeof data.autoStart === 'boolean') updates.AutoStart = data.autoStart ? '1' : '0';
+      if (typeof data.autoSwitch === 'boolean') updates.AutoSwitch = data.autoSwitch ? '1' : '0';
+      if (typeof data.miniMode === 'boolean') updates.MiniMode = data.miniMode ? '1' : '0';
+      if (Number.isFinite(Number(data.minDwellSeconds))) {
+        updates.MinDwellSeconds = String(Math.max(0, Math.min(60, Math.round(Number(data.minDwellSeconds)))));
+      }
+      if (Number.isFinite(Number(data.fallbackPollSeconds))) {
+        updates.FallbackPollSeconds = String(Math.max(15, Math.min(300, Math.round(Number(data.fallbackPollSeconds)))));
+      }
+      if (typeof data.showStartToast === 'boolean') updates.ShowStartToast = data.showStartToast ? 'True' : 'False';
+      if (typeof data.showProgressToast === 'boolean') updates.ShowProgressToast = data.showProgressToast ? 'True' : 'False';
+      if (typeof data.showFinishToast === 'boolean') updates.ShowFinishToast = data.showFinishToast ? 'True' : 'False';
+
+      if (!getCfgPath()) {
+        await resolvePaths(true);
+      }
+      if (!getCfgPath()) {
+        return { ok: false, error: 'pet_root_unresolved' };
+      }
+      writeCfg(getCfgPath(), updates);
+      return { ok: true };
+    });
+
+    orca.panels.handle('pet.updateSkinMapping', async (input) => {
+      const skinId = input && typeof input.skinId === 'string' ? input.skinId.trim() : '';
+      const forText = input && typeof input.forText === 'string' ? input.forText.trim() : '';
+      if (!SAFE_SKIN_ID_RE.test(skinId)) {
+        return { ok: false, error: 'invalid_skin_id' };
+      }
+      const skinsDir = getSkinsDir();
+      if (!skinsDir) return { ok: false, error: 'pet_root_unresolved' };
+      const overrides = loadLocalSkinOverrides(skinsDir);
+      const parts = forText
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length === 0) {
+        delete overrides[skinId];
+      } else {
+        overrides[skinId] = parts;
+      }
+      saveLocalSkinOverrides(skinsDir, overrides);
+      writeCfg(getCfgPath(), { ReloadSkins: '1' });
+      return { ok: true, file: getLocalOverridesPath(skinsDir) };
+    });
+
+    orca.panels.handle('pet.control', async (input) => {
+      const action = input && typeof input.action === 'string' ? input.action : '';
+      if (action === 'start') {
+        crashCircuitOpen = false;
+        crashTimestamps = [];
+        return await launchPet('panel-start');
+      }
+      if (action === 'stop') return await stopPetByUser();
+      if (action === 'restart') {
+        crashCircuitOpen = false;
+        crashTimestamps = [];
+        await stopPetByUser();
+        await new Promise((r) => setTimeout(r, 250));
+        return await launchPet('panel-restart');
+      }
+      if (action === 'resetPosition') {
+        if (!getCfgPath()) await resolvePaths(true);
+        if (!getCfgPath()) return { ok: false, error: 'pet_root_unresolved' };
+        writeCfg(getCfgPath(), { ResetPosition: '1' });
+        return { ok: true };
+      }
+      if (action === 'syncStatePath') {
+        if (!resolvedPetRoot) await resolvePaths(true);
+        if (!resolvedPetRoot) return { ok: false, error: 'pet_root_unresolved' };
+        const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
+        const val = path.resolve(stateFilePath).toLowerCase() === defaultForRoot.toLowerCase()
+          ? ''
+          : stateFilePath;
+        writeCfg(getCfgPath(), { StateFilePath: val });
+        writeStateAtomic();
+        return { ok: true };
+      }
+      return { ok: false, error: 'unknown_action' };
+    });
+  }
+
+  if (orca.settings && typeof orca.settings.onDidChange === 'function') {
+    disposables.push(
+      orca.settings.onDidChange(async () => {
+        await loadSettings();
+        if (resolvedPetRoot && getCfgPath()) {
+          const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
+          const val = stateFilePath && path.resolve(stateFilePath).toLowerCase() !== defaultForRoot.toLowerCase()
+            ? stateFilePath
+            : '';
+          writeCfg(getCfgPath(), { StateFilePath: val });
+        }
+        writeStateAtomic();
+      }),
+    );
+  }
+
+  disposables.push(
+    orca.events.on('agent.status.changed', async (ev) => {
+      if (!ev) return;
+      ensureTodayStats();
+      const wsId = ev.workspaceListId || ev.workspaceId || '';
+      if (wsId && !workspacesById.has(wsId)) {
+        await refreshWorkspaces();
+      }
+      const wsInfo = resolveWorkspaceInfo(wsId);
+      const key = ev.terminalId || ev.paneKey || ev.sessionId || ev.orcaSessionId || `${wsId || 'global'}:event`;
+
+      let meta = agentMetaCache.get(key) || (ev.terminalId ? agentMetaCache.get(ev.terminalId) : null);
+      if (!meta && wsId) {
+        try {
+          const res = await orca.host.call('agents.list', { workspaceId: wsId });
+          const agents = res && Array.isArray(res.agents) ? res.agents : [];
+          for (const ag of agents) {
+            if (!ag) continue;
+            const m = {
+              agentType: ag.agent || 'agent',
+              title: stripMarkdown((ag.task && ag.task.title) || ag.title || '', 64),
+            };
+            if (ag.sessionId) agentMetaCache.set(ag.sessionId, m);
+            if (ag.terminalId) agentMetaCache.set(ag.terminalId, m);
+          }
+          meta = agentMetaCache.get(key) || (ev.terminalId ? agentMetaCache.get(ev.terminalId) : null);
+        } catch {
+          // non-fatal
+        }
+      }
+
+      const prev = activeItems.get(key);
+      const now = ev.receivedAt || Date.now();
+      const resolvedTitle = stripMarkdown(ev.title || (meta && meta.title) || (prev && prev.title) || '', 64);
+      const item = {
+        id: key,
+        workspaceName: wsInfo.name,
+        botName: wsInfo.name,
+        hostId: wsInfo.hostId,
+        hostLabel: wsInfo.hostLabel,
+        hasUnread: wsInfo.unread,
+        agentType: (meta && meta.agentType) || (prev && prev.agentType) || 'agent',
+        state: ev.state || 'done',
+        title: resolvedTitle,
+        toolName: (prev && prev.toolName) || '',
+        lastAction: (prev && prev.lastAction) || '',
+        recentActions: prev && Array.isArray(prev.recentActions) ? [...prev.recentActions] : [],
+        worktreeId: wsId,
+        startedAt: (prev && prev.startedAt) || (ev.mainAgent && ev.mainAgent.stateStartedAt) || now,
+        updatedAt: now,
+        lastActivityAt: now,
+      };
+      if (item.recentActions.length === 0 && resolvedTitle) {
+        pushRecentAction(item, resolvedTitle);
+      }
+
+      if (isWorkingState(ev.state)) {
+        const isNewStart = !prev;
+        activeItems.set(key, item);
+        if (isNewStart) {
+          dailyStats.startedCount += 1;
+          saveDailyStats(getDailyStatsPath(), dailyStats);
+          recordEvent('started', item, resolvedTitle);
+        }
+      } else if (isAttentionState(ev.state)) {
+        activeItems.delete(key);
+        recordEvent('permission', item, ev.state === 'waiting' ? '需要授权或确认，点此跳 Orca' : '任务受阻，点此跳 Orca 查看');
+        void refreshBotItems(false).then(() => scheduleFlush(100));
+      } else {
+        const failed = ev.mainAgent && ev.mainAgent.outcome === 'failure';
+        if (prev) {
+          activeItems.delete(key);
+          lastProgressByKey.delete(key);
+          const dur = Math.max(0, now - (prev.startedAt || now));
+          dailyStats.totalDurationMs += dur;
+          if (failed) {
+            dailyStats.failedCount += 1;
+            recordFailedItem(prev, '任务执行失败，请查看');
+          } else {
+            dailyStats.completedCount += 1;
+          }
+          saveDailyStats(getDailyStatsPath(), dailyStats);
+          recordEvent(failed ? 'error' : 'finished', prev, failed ? '执行出错，请查看' : prev.title || '');
+        } else if (failed) {
+          dailyStats.failedCount += 1;
+          saveDailyStats(getDailyStatsPath(), dailyStats);
+          recordFailedItem(item, '任务执行失败，请查看');
+          recordEvent('error', item, '执行出错，请查看');
+        }
+        void refreshWorkspaces().then(() => refreshBotItems(false)).then(() => scheduleFlush(120));
+      }
+
+      ensureActiveProgressLoop();
+      scheduleFlush(80);
+    }),
+  );
+
+  if (orca.hooks && typeof orca.hooks.on === 'function') {
+    disposables.push(
+      orca.hooks.on('agent.tool.before', (ev) => {
+        try {
+          if (!ev || !ev.tool) return;
+          const wsId = ev.workspaceId || '';
+          const item = findActiveItemByTerminalOrWorkspace(ev.terminalId, wsId);
+          const now = Date.now();
+          const toolName = stripMarkdown(ev.tool, 24);
+          const detail = summarizeToolInput(toolName, ev.input);
+
+          if (item) {
+            item.toolName = toolName;
+            const formatted = detail ? `${toolName} · ${detail}` : toolName;
+            pushRecentAction(item, formatted);
+            item.updatedAt = now;
+            item.lastActivityAt = now;
+            if (!item.agentType || item.agentType === 'agent') {
+              item.agentType = ev.agent || item.agentType;
+            }
+
+            const prevProg = lastProgressByKey.get(item.id);
+            const sameTool = prevProg && prevProg.tool === toolName;
+            const inCooldown = prevProg && now - prevProg.at < PROGRESS_COOLDOWN_MS;
+            if (!sameTool && !inCooldown) {
+              lastProgressByKey.set(item.id, { tool: toolName, at: now });
+              recordEvent('progress', item, formatted);
+            }
+            scheduleFlush(120);
+          }
+        } catch {
+          // never block hook
+        }
+      }),
+    );
+
+    disposables.push(
+      orca.hooks.on('agent.tool.after', (ev) => {
+        try {
+          if (!ev || !ev.tool) return;
+          const wsId = ev.workspaceId || '';
+          const item = findActiveItemByTerminalOrWorkspace(ev.terminalId, wsId);
+          if (item) {
+            item.updatedAt = Date.now();
+            item.lastActivityAt = Date.now();
+            const out = ev.output;
+            if (out && typeof out === 'object' && (out.isError || out.error)) {
+              const errSummary = stripMarkdown(`${ev.tool} 报错：${out.error || out.message || '执行失败'}`, 64);
+              recordFailedItem(item, errSummary);
+              recordEvent('error', item, errSummary);
+              scheduleFlush(100);
+            }
+          }
+        } catch {
+          // observe only
+        }
+      }),
+    );
+  }
+
+  disposables.push(
+    orca.events.on('workspace.created', async (ev) => {
+      if (ev && (ev.workspaceListId || ev.workspaceId)) {
+        const id = ev.workspaceListId || ev.workspaceId;
+        workspacesById.set(id, {
+          id,
+          name: path.basename(ev.path || '') || ev.branch || '新工作区',
+          path: ev.path || '',
+          kind: ev.kind || 'worktree',
+          hostId: 'local',
+          hostLabel: '',
+          unread: false,
+        });
+        totalWorktrees = workspacesById.size;
+      } else {
+        await refreshWorkspaces();
+      }
+      scheduleFlush(150);
+    }),
+  );
+
+  disposables.push(
+    orca.events.on('workspace.removed', (ev) => {
+      const id = ev && (ev.workspaceListId || ev.workspaceId);
+      if (id) {
+        workspacesById.delete(id);
+        totalWorktrees = workspacesById.size;
+        for (const [key, item] of activeItems.entries()) {
+          if (item.worktreeId === id) {
+            activeItems.delete(key);
+            lastProgressByKey.delete(key);
+            recordEvent('finished', item);
+          }
+        }
+        ensureActiveProgressLoop();
+        scheduleFlush(150);
+      }
+    }),
+  );
+
+  disposables.push(
+    orca.events.on('workspace.changed', async () => {
+      // Strictly mirror Orca's real unread state whenever focus/workspace changes
+      await refreshWorkspaces();
+      await refreshBotItems(false);
+      scheduleFlush(100);
+    }),
+  );
+
+  await initialSync();
+
+  // Adaptive attention sync: 20s only while unread/needs-you exist (so reading in Orca/WeChat clears promptly),
+  // otherwise 120s for remote host / background items (keeps idle CPU ~0%)
+  function scheduleAttentionSync() {
+    if (disposed) return;
+    if (attentionTimer) clearTimeout(attentionTimer);
+    const hasPendingAttention = attentionState.unreadCount > 0 || attentionState.needsYou.length > 0;
+    const intervalMs = hasPendingAttention ? 20000 : 120000;
+    attentionTimer = setTimeout(async () => {
+      if (disposed) return;
+      try {
+        const prevKey = JSON.stringify({ attentionState, activeCount: activeItems.size });
+        const workspaces = await refreshWorkspaces();
+        if (Array.isArray(workspaces)) {
+          const activeWsIds = new Set();
+          for (const ws of workspaces) {
+            if (!ws || !ws.id) continue;
+            const isWorking = ws.status && (ws.status.state === 'working' || ws.status.state === 'permission');
+            if (isWorking) {
+              activeWsIds.add(ws.id);
+              await syncWorkspaceAgents(ws);
+            }
+          }
+          // Reconcile ONLY when workspace.list succeeded; never clear activeItems on transient failure!
+          for (const [k, item] of Array.from(activeItems.entries())) {
+            if (item.worktreeId && !activeWsIds.has(item.worktreeId)) {
+              activeItems.delete(k);
+            }
+          }
+        }
+        await refreshBotItems(true);
+        ensureActiveProgressLoop();
+        if (JSON.stringify({ attentionState, activeCount: activeItems.size }) !== prevKey) {
+          writeStateAtomic();
+        }
+      } finally {
+        scheduleAttentionSync();
+      }
+    }, intervalMs);
+  }
+  scheduleAttentionSync();
+  scheduleRemotePoll();
+
+  const cfg = getCfgPath() ? parseCfg(getCfgPath()) : parseCfg('');
+  if (resolvedPetRoot && parseBool(cfg.AutoStart, true)) {
+    void launchPet('orca-autostart');
+  }
+
+  return {
+    dispose() {
+      disposed = true;
+      stopActiveProgressLoop();
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      if (attentionTimer) {
+        clearTimeout(attentionTimer);
+        attentionTimer = null;
+      }
+      if (remotePollTimer) {
+        clearTimeout(remotePollTimer);
+        remotePollTimer = null;
+      }
+      for (const d of disposables) {
+        try {
+          if (d && typeof d.dispose === 'function') d.dispose();
+        } catch {
+          // ignore
+        }
+      }
+    },
+  };
+}

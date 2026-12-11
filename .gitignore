@@ -1,0 +1,20 @@
+# Build outputs & runtime artifacts (ship compiled binaries via GitHub Releases)
+bin/
+obj/
+logs/
+TestResults/
+
+# Local runtime IPC & user state
+state.json
+daily-stats.json
+orca-pet.cfg
+*.tmp.*
+local.overrides.json
+skins/local.overrides.json
+
+# Editor / IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo

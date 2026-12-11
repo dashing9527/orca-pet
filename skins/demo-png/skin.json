@@ -1,0 +1,12 @@
+{
+  "displayName": "示例 PNG 团子",
+  "builtin": "orca",
+  "fps": 6,
+  "size": 88,
+  "frames": {
+    "idle": ["idle_1.png", "idle_2.png"],
+    "busy": ["busy_1.png", "busy_2.png"],
+    "sleep": ["sleep_1.png"],
+    "blink": ["blink.png"]
+  }
+}

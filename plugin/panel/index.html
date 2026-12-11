@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <title>Orca Pet 设置</title>
+  <style>
+    :root {
+      --bg: var(--orca-background, #ffffff);
+      --surface: var(--orca-card, #f8fafc);
+      --surface-hover: var(--orca-accent, #f1f5f9);
+      --input-bg: var(--orca-background, #ffffff);
+      --thumb-bg: var(--orca-muted, #f1f5f9);
+      --border: var(--orca-border, #e2e8f0);
+      --input-border: var(--orca-input, var(--orca-border, #cbd5e1));
+      --text: var(--orca-foreground, #0f172a);
+      --muted: var(--orca-muted-foreground, #64748b);
+      --accent: #0d9488;
+      --accent-soft: rgba(13, 148, 136, 0.12);
+      --accent-text: #0f766e;
+      --danger: var(--orca-destructive, #e11d48);
+      --danger-soft: rgba(225, 29, 72, 0.08);
+      --ok: #16a34a;
+      --toast-bg: var(--orca-popover, #0f172a);
+      --toast-fg: var(--orca-popover-foreground, #f8fafc);
+    }
+    html.dark:not([data-panel-theme="light"]) {
+      --bg: var(--orca-background, #0f1624);
+      --surface: var(--orca-card, #162033);
+      --surface-hover: var(--orca-accent, #1e293b);
+      --input-bg: var(--orca-background, #0f172a);
+      --thumb-bg: rgba(241, 245, 249, 0.92);
+      --border: var(--orca-border, rgba(148, 163, 184, 0.22));
+      --input-border: var(--orca-input, rgba(148, 163, 184, 0.28));
+      --text: var(--orca-foreground, #f1f5f9);
+      --muted: var(--orca-muted-foreground, #94a3b8);
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.14);
+      --accent-text: #99f6e4;
+      --danger: var(--orca-destructive, #fb7185);
+      --danger-soft: rgba(251, 113, 133, 0.12);
+      --ok: #4ade80;
+      --toast-bg: var(--orca-popover, #1e293b);
+      --toast-fg: var(--orca-popover-foreground, #f8fafc);
+    }
+    html[data-panel-theme="light"] {
+      --bg: #ffffff;
+      --surface: #f8fafc;
+      --surface-hover: #f1f5f9;
+      --input-bg: #ffffff;
+      --thumb-bg: #f1f5f9;
+      --border: #e2e8f0;
+      --input-border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0d9488;
+      --accent-soft: rgba(13, 148, 136, 0.12);
+      --accent-text: #0f766e;
+      --danger: #e11d48;
+      --danger-soft: rgba(225, 29, 72, 0.08);
+      --ok: #16a34a;
+      --toast-bg: #0f172a;
+      --toast-fg: #f8fafc;
+    }
+    html[data-panel-theme="dark"] {
+      --bg: #0f1624;
+      --surface: #162033;
+      --surface-hover: #1e293b;
+      --input-bg: #0f172a;
+      --thumb-bg: rgba(241, 245, 249, 0.92);
+      --border: rgba(148, 163, 184, 0.22);
+      --input-border: rgba(148, 163, 184, 0.28);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.14);
+      --accent-text: #99f6e4;
+      --danger: #fb7185;
+      --danger-soft: rgba(251, 113, 133, 0.12);
+      --ok: #4ade80;
+      --toast-bg: #1e293b;
+      --toast-fg: #f8fafc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+      font-size: 12.5px;
+      line-height: 1.45;
+      overflow-x: hidden;
+    }
+    .section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      margin-bottom: 10px;
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .sec-title { font-weight: 600; font-size: 12.5px; letter-spacing: 0.2px; }
+    .muted { color: var(--muted); font-size: 11px; }
+    .status-line { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+    .dot.on { background: var(--ok); box-shadow: 0 0 6px rgba(74, 222, 128, 0.55); }
+    .dot.warn { background: var(--danger); }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 5px 9px;
+      font-size: 11.5px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover { background: var(--surface-hover); border-color: var(--accent); }
+    button.primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+    button.danger { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+    .skin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .skin-card {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px;
+      background: var(--input-bg);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .skin-card:hover { background: var(--surface-hover); }
+    .skin-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .thumb {
+      width: 52px; height: 52px; border-radius: 8px;
+      background: var(--thumb-bg);
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+    }
+    .thumb img { width: 46px; height: 46px; object-fit: contain; }
+    .skin-name { font-weight: 600; font-size: 11.5px; text-align: center; }
+    .skin-tag { font-size: 10px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 0; }
+    .row + .row { border-top: 1px solid rgba(148, 163, 184, 0.1); }
+    input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+    input[type="number"], input[type="text"] {
+      background: var(--input-bg);
+      border: 1px solid var(--input-border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 4px 7px;
+      font-size: 11.5px;
+      font-family: inherit;
+    }
+    input[type="number"] { width: 64px; text-align: right; }
+    input[type="text"] { min-width: 0; width: 100%; }
+    .map-row { display: grid; grid-template-columns: 78px 1fr; gap: 6px; align-items: center; margin-top: 6px; }
+    .map-label { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .seg-group { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 4px; }
+    .seg-btn { text-align: center; padding: 6px 4px; font-size: 11px; }
+    .seg-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+    .toast-bar {
+      position: fixed; bottom: 10px; left: 12px; right: 12px;
+      background: var(--toast-bg); border: 1px solid var(--accent); color: var(--toast-fg);
+      border-radius: 8px; padding: 6px 10px; font-size: 11.5px; display: none;
+    }
+    .crash-box {
+      font-size: 11px; color: var(--danger); background: var(--danger-soft);
+      border: 1px solid var(--danger); border-radius: 7px; padding: 6px 8px;
+      margin-top: 8px; word-break: break-all; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">宠物进程状态</span>
+      <button id="btnRefresh">刷新</button>
+    </div>
+    <div class="status-line">
+      <span id="procDot" class="dot"></span>
+      <span id="procText">读取中...</span>
+    </div>
+    <div class="btn-row">
+      <button id="btnStart" class="primary">启动</button>
+      <button id="btnRestart">重启</button>
+      <button id="btnStop" class="danger">退出</button>
+      <button id="btnResetPos">位置复位</button>
+    </div>
+    <div id="crashBox" class="crash-box"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">路径与同步</span>
+      <button id="btnAlignPaths" class="primary">一键对齐</button>
+    </div>
+    <div class="row" style="flex-direction:column; align-items:stretch; gap:4px;">
+      <span class="muted">宠物安装目录（留空则自动发现运行中的 OrcaPet.exe）</span>
+      <input id="inpPetRoot" type="text" placeholder="如 D:\path\to\orca-pet-avalonia" />
+    </div>
+    <div class="row" style="flex-direction:column; align-items:stretch; gap:4px;">
+      <span class="muted">状态文件路径（留空则默认宠物目录下 state.json）</span>
+      <input id="inpStatePath" type="text" placeholder="留空自动使用 <宠物目录>\state.json" />
+    </div>
+    <div id="pathStatusHint" class="muted" style="margin-top:4px;"></div>
+    <div id="pathCandidates" class="btn-row" style="margin-top:6px;"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">今日战报</span>
+      <button id="btnCopyReport">复制 3 行战报</button>
+    </div>
+    <div id="dailyReportBox" style="font-size:11.5px; line-height:1.65;"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">皮肤形象</span>
+      <span class="muted">点击切换（按需加载）</span>
+    </div>
+    <div id="skinGrid" class="skin-grid"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">运行数样式</span>
+      <span class="muted">最多 5 枚，超出合并 +N</span>
+    </div>
+    <div id="countStyleGroup" class="seg-group">
+      <button class="seg-btn" data-style="A">A · 胶囊</button>
+      <button class="seg-btn" data-style="B">B · 星尘</button>
+      <button class="seg-btn" data-style="C">C · 徽章</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">按干活对象自动换肤</span>
+      <input id="chkAutoSwitch" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>最短驻留时间（秒）</span>
+      <input id="numDwell" type="number" min="0" max="60" />
+    </div>
+    <div class="muted" style="margin-top:4px;">绑定规则（bot:名 或 workspace:名，逗号分隔，回车保存）：</div>
+    <div id="mappingList"></div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">行为与冒泡设置</span>
+    </div>
+    <div class="row">
+      <span>隐私 / 演示模式（隐藏项目与命令）</span>
+      <input id="chkPrivacyMode" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>全屏 / 会议自动勿扰（退出后汇总）</span>
+      <input id="chkAutoDnd" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>手动勿扰（暂停所有冒泡）</span>
+      <input id="chkManualDnd" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>卡死无动作预警（分钟，0关闭）</span>
+      <input id="numStuck" type="number" min="0" max="60" />
+    </div>
+    <div class="row">
+      <span>随 Orca 启动自动拉起</span>
+      <input id="chkAutoStart" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>迷你模式（小尺寸）</span>
+      <input id="chkMiniMode" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>新任务开始时冒泡</span>
+      <input id="chkStartToast" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>中途工具进展冒泡</span>
+      <input id="chkProgressToast" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>任务结束 / 报错提示</span>
+      <input id="chkFinishToast" type="checkbox" />
+    </div>
+    <div class="row">
+      <span>无插件兜底轮询（秒）</span>
+      <input id="numFallback" type="number" min="15" max="300" />
+    </div>
+    <div class="row" style="flex-direction:column; align-items:stretch; gap:5px;">
+      <span>面板主题</span>
+      <div id="panelThemeGroup" class="seg-group">
+        <button class="seg-btn" data-theme="orca">跟随 Orca</button>
+        <button class="seg-btn" data-theme="light">浅色</button>
+        <button class="seg-btn" data-theme="dark">深色</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="sec-head">
+      <span class="sec-title">未读判定规则</span>
+    </div>
+    <div class="muted" style="line-height:1.55;">
+      未读状态<strong>完全以 Orca 为准</strong>（镜像同步工作区 unread 与待办 needs-you，宠物不在本地自记已读）。无论在 Orca 点开、微信回复还是点卡片跳转，只要 Orca 侧已读，宠物数秒内自动消除未读；点气泡 × 仅收起当前提示，不影响未读状态。
+    </div>
+  </div>
+
+  <div id="toastBar" class="toast-bar"></div>
+  <script src="./panel.js"></script>
+</body>
+</html>

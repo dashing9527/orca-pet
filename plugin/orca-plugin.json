@@ -1,0 +1,87 @@
+{
+  "manifestVersion": 2,
+  "id": "pet-state-bridge",
+  "name": "Pet State Bridge",
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "事件驱动同步 Orca 状态到桌面宠物，支持随 Orca 自启与异常自愈，并提供侧栏配置面板。",
+  "execution": "trusted-worker",
+  "engines": {
+    "orca": ">=1.4.274"
+  },
+  "main": "src/worker.mjs",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "pet-settings",
+        "title": "桌面宠物设置",
+        "icon": {
+          "path": "M12 13.5 C9.2 13.5 7 15.6 7 17.8 C7 19.3 8.1 20.2 9.6 20.2 C10.5 20.2 11.2 19.8 12 19.8 C12.8 19.8 13.5 20.2 14.4 20.2 C15.9 20.2 17 19.3 17 17.8 C17 15.6 14.8 13.5 12 13.5 Z M5.5 9.5 C4.5 9.5 3.8 10.5 4 11.7 C4.2 12.8 5.1 13.5 6.1 13.3 C7.1 13.1 7.6 12.1 7.4 11 C7.2 9.9 6.4 9.5 5.5 9.5 Z M9.6 6 C8.6 6 7.9 7 8.1 8.2 C8.3 9.3 9.1 10 10.1 9.8 C11.1 9.6 11.6 8.6 11.4 7.5 C11.2 6.4 10.5 6 9.6 6 Z M14.4 6 C13.5 6 12.8 6.4 12.6 7.5 C12.4 8.6 12.9 9.6 13.9 9.8 C14.9 10 15.7 9.3 15.9 8.2 C16.1 7 15.4 6 14.4 6 Z M18.5 9.5 C17.6 9.5 16.8 9.9 16.6 11 C16.4 12.1 16.9 13.1 17.9 13.3 C18.9 13.5 19.8 12.8 20 11.7 C20.2 10.5 19.5 9.5 18.5 9.5 Z",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "ui": "html",
+        "entry": "panel/index.html"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.before"
+      },
+      {
+        "event": "agent.tool.after"
+      }
+    ],
+    "settings": [
+      {
+        "key": "petRoot",
+        "title": "宠物安装目录（根目录）",
+        "description": "Orca Pet 安装根目录（包含 bin/OrcaPet.exe）；留空时自动发现运行中的 OrcaPet.exe 所在目录。state.json、orca-pet.cfg、skins、logs 一律以此为根。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "stateFilePath",
+        "title": "状态 JSON 文件路径",
+        "description": "Orca Pet 监听的状态文件路径；留空自动推导为宠物安装目录下的 state.json。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "remoteEnvironments",
+        "title": "远程 Orca 环境列表（可选）",
+        "description": "逗号分隔的远程 Orca 环境名或地址（如 dev-box）；留空则仅监控本机。",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  }
+}
