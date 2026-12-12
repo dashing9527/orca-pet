@@ -21,7 +21,23 @@ namespace OrcaPet.Core
                 string path = string.IsNullOrWhiteSpace(overridePath) ? GetSettingsPath() : overridePath;
                 if (!File.Exists(path)) return settings;
 
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                string[] lines = null;
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        using var sr = new StreamReader(fs, Encoding.UTF8);
+                        string content = sr.ReadToEnd();
+                        lines = content.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+                        break;
+                    }
+                    catch
+                    {
+                        System.Threading.Thread.Sleep(30);
+                    }
+                }
+                if (lines == null) return settings;
                 for (int i = 0; i < lines.Length; i++)
                 {
                     string line = lines[i].Trim();

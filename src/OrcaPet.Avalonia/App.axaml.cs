@@ -469,17 +469,33 @@ namespace OrcaPet.Avalonia
 
                 _cfgDebounce = new Timer(_ =>
                 {
-                    if ((DateTime.UtcNow - _lastSelfSaveUtc).TotalMilliseconds < 600) return;
+                    double sinceSelfSave = (DateTime.UtcNow - _lastSelfSaveUtc).TotalMilliseconds;
+                    if (sinceSelfSave < 600)
+                    {
+                        int retryMs = Math.Max(80, (int)Math.Ceiling(600 - sinceSelfSave) + 40);
+                        try { _cfgDebounce?.Change(retryMs, Timeout.Infinite); } catch { }
+                        return;
+                    }
                     Dispatcher.UIThread.Post(ReloadCfgOnUi);
                 }, null, Timeout.Infinite, Timeout.Infinite);
 
-                _cfgWatcher = new FileSystemWatcher(cfgDir, cfgFile)
+                string fullCfgPath = Path.GetFullPath(cfgPath);
+                bool IsTargetCfg(string p)
                 {
-                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime,
+                    if (string.IsNullOrEmpty(p)) return false;
+                    try { return string.Equals(Path.GetFullPath(p), fullCfgPath, StringComparison.OrdinalIgnoreCase); }
+                    catch { return false; }
+                }
+
+                _cfgWatcher = new FileSystemWatcher(cfgDir)
+                {
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.CreationTime,
+                    IncludeSubdirectories = false,
                     EnableRaisingEvents = true
                 };
-                _cfgWatcher.Changed += (_, _) => { try { _cfgDebounce.Change(180, Timeout.Infinite); } catch { } };
-                _cfgWatcher.Created += (_, _) => { try { _cfgDebounce.Change(180, Timeout.Infinite); } catch { } };
+                _cfgWatcher.Changed += (_, e) => { if (IsTargetCfg(e.FullPath)) { try { _cfgDebounce.Change(80, Timeout.Infinite); } catch { } } };
+                _cfgWatcher.Created += (_, e) => { if (IsTargetCfg(e.FullPath)) { try { _cfgDebounce.Change(80, Timeout.Infinite); } catch { } } };
+                _cfgWatcher.Renamed += (_, e) => { if (IsTargetCfg(e.FullPath)) { try { _cfgDebounce.Change(80, Timeout.Infinite); } catch { } } };
             }
             catch { }
         }
@@ -491,6 +507,10 @@ namespace OrcaPet.Avalonia
             bool countStyleChanged = !string.Equals(_settings.CountStyle, reloaded.CountStyle, StringComparison.OrdinalIgnoreCase);
             bool miniChanged = _settings.MiniMode != reloaded.MiniMode;
             bool fallbackChanged = _settings.FallbackPollSeconds != reloaded.FallbackPollSeconds;
+
+            bool toastChanged = _settings.ShowStartToast != reloaded.ShowStartToast
+                || _settings.ShowProgressToast != reloaded.ShowProgressToast
+                || _settings.ShowFinishToast != reloaded.ShowFinishToast;
 
             _settings.SkinId = reloaded.SkinId;
             _settings.CountStyle = reloaded.CountStyle;
@@ -525,9 +545,19 @@ namespace OrcaPet.Avalonia
             _controller.FlushDndSummaryIfReady(IsBubbleVisible(), _petWindow.IsVisible);
 
             if (skinChanged)
+            {
+                _pendingAutoSkin = null;
+                _dwellTimer.Stop();
+                _lastAutoSwitchUtc = DateTime.UtcNow;
                 _petWindow.ApplySkinVisual(_skinManager.GetById(_settings.SkinId), forceReload: true);
+            }
             else
                 ApplyAutoSwitchSkin(_controller.LatestSnapshot, true);
+
+            if (skinChanged || countStyleChanged || miniChanged || toastChanged)
+            {
+                RuntimeLogger.Info($"Hot-reloaded cfg: Skin={_settings.SkinId}, CountStyle={_settings.CountStyle}, MiniMode={_settings.MiniMode}, Toasts={_settings.ShowStartToast}/{_settings.ShowProgressToast}/{_settings.ShowFinishToast}");
+            }
 
             if (fallbackChanged)
             {

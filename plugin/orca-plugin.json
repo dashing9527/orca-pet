@@ -2,9 +2,25 @@
   "manifestVersion": 2,
   "id": "pet-state-bridge",
   "name": "Pet State Bridge",
-  "version": "1.0.2",
+  "version": "1.0.5",
   "license": "MIT",
   "description": "事件驱动同步 Orca 状态到桌面宠物，支持随 Orca 自启与异常自愈，并提供侧栏配置面板。",
+  "cover": {
+    "path": "images/cover.png",
+    "alt": "Orca Pet desktop companion and Orca sidebar settings panel"
+  },
+  "screenshots": [
+    {
+      "path": "images/desktop-pet.png",
+      "alt": "Orca Pet floating on desktop displaying active Orca agent status",
+      "caption": "桌面悬浮宠物实时显示运行中任务与冒泡提醒"
+    },
+    {
+      "path": "images/settings-panel.png",
+      "alt": "Orca Pet sidebar settings panel with skin switcher and path sync",
+      "caption": "Orca 侧栏面板：热切换皮肤、样式、气泡开关与路径一键对齐"
+    }
+  ],
   "execution": "trusted-worker",
   "engines": {
     "orca": ">=1.4.274"

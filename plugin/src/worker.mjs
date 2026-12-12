@@ -6,7 +6,12 @@ import { spawn, execFile } from 'node:child_process';
 const WORKER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(WORKER_DIR, '..');
 const DEFAULT_PROJECT_ROOT = path.resolve(PLUGIN_ROOT, '..');
-const DEFAULT_STATE_FILE = path.join(DEFAULT_PROJECT_ROOT, 'state.json');
+const PLUGIN_KEY = 'local.pet-state-bridge';
+function getPetRootCachePath() {
+  return process.env.APPDATA
+    ? path.join(process.env.APPDATA, 'orca', 'plugins', PLUGIN_KEY, 'pet-root-cache.json')
+    : '';
+}
 
 const REMOTE_ACTIVE_POLL_MS = 60000;
 const REMOTE_IDLE_POLL_MS = 120000;
@@ -138,6 +143,7 @@ function loadDailyStats(statsPath) {
 }
 
 function saveDailyStats(statsPath, stats) {
+  if (!statsPath || typeof statsPath !== 'string' || !statsPath.trim()) return;
   try {
     const dir = path.dirname(statsPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -199,12 +205,29 @@ function writeCfg(cfgPath, updates) {
     const k = sanitizeCfgToken(rawK).replace(/=/g, '');
     const v = sanitizeCfgToken(rawV);
     if (!k) continue;
+    if (k === 'StateFilePath' && !v) continue;
     lines.push(`${k}=${v}`);
   }
-  const tmpPath = `${cfgPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, `${lines.join('\r\n')}\r\n`, 'utf8');
-  fs.renameSync(tmpPath, cfgPath);
-  return merged;
+  const content = `${lines.join('\r\n')}\r\n`;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      // In-place write reliably triggers FileSystemWatcher Changed on Windows (including older OrcaPet.exe)
+      fs.writeFileSync(cfgPath, content, 'utf8');
+      return merged;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2 && err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+        const until = Date.now() + 25;
+        while (Date.now() < until) {
+          // brief retry for transient file lock
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
 }
 
 function parseBool(v, fallback = false) {
@@ -323,6 +346,10 @@ function normalizePetRoot(raw) {
   return p;
 }
 
+function isValidPetRoot(rootDir) {
+  return Boolean(rootDir && fs.existsSync(path.join(rootDir, 'bin', 'OrcaPet.exe')));
+}
+
 function isAvaloniaPetRoot(rootDir) {
   if (!rootDir) return false;
   const binDir = path.join(rootDir, 'bin');
@@ -330,21 +357,143 @@ function isAvaloniaPetRoot(rootDir) {
     || fs.existsSync(path.join(binDir, 'Avalonia.Base.dll'));
 }
 
+function loadCachedPetRoot() {
+  const cachePath = getPetRootCachePath();
+  if (!cachePath) return '';
+  try {
+    if (!fs.existsSync(cachePath)) return '';
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    return parsed && typeof parsed.petRoot === 'string' ? normalizePetRoot(parsed.petRoot) : '';
+  } catch {
+    return '';
+  }
+}
+
+function saveCachedPetRoot(rootDir) {
+  const cachePath = getPetRootCachePath();
+  if (!cachePath || !rootDir) return;
+  try {
+    const normalized = normalizePetRoot(rootDir);
+    if (!normalized) return;
+    const prev = loadCachedPetRoot();
+    if (prev && prev.toLowerCase() === normalized.toLowerCase()) return;
+    const dir = path.dirname(cachePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${cachePath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ petRoot: normalized, updatedAt: Date.now() }, null, 2), 'utf8');
+    fs.renameSync(tmp, cachePath);
+  } catch {
+    // non-fatal
+  }
+}
+
+function discoverInstallProvenancePetRoot(pluginRoot = PLUGIN_ROOT) {
+  const candidates = [];
+  const hashName = path.basename(pluginRoot);
+  const provDir = path.resolve(pluginRoot, '..', '.install-provenance');
+  const provenanceFiles = [
+    path.join(provDir, `${hashName}.json`),
+    path.join(provDir, hashName),
+  ];
+  try {
+    if (fs.existsSync(provDir)) {
+      const jsonFiles = fs.readdirSync(provDir)
+        .filter((f) => f.toLowerCase().endsWith('.json'))
+        .map((f) => {
+          const full = path.join(provDir, f);
+          let mtimeMs = 0;
+          try { mtimeMs = fs.statSync(full).mtimeMs; } catch { /* ignore */ }
+          return { full, mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .map((x) => x.full);
+      for (const jf of jsonFiles) {
+        if (!provenanceFiles.includes(jf)) provenanceFiles.push(jf);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  provenanceFiles.push(path.resolve(pluginRoot, '..', '..', 'plugins.lock.json'));
+
+  for (const file of provenanceFiles) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const entry = parsed && parsed.entry
+        ? parsed.entry
+        : (parsed && parsed.plugins && parsed.plugins[PLUGIN_KEY]);
+      const src = entry && entry.source;
+      if (src && src.kind === 'local-path' && typeof src.path === 'string' && src.path.trim()) {
+        const pluginSrcPath = path.resolve(src.path.trim());
+        candidates.push(normalizePetRoot(path.resolve(pluginSrcPath, '..')));
+        candidates.push(normalizePetRoot(pluginSrcPath));
+      }
+    } catch {
+      // ignore malformed provenance
+    }
+  }
+  const seen = new Set();
+  const valid = [];
+  for (const c of candidates) {
+    if (!c) continue;
+    const key = c.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isValidPetRoot(c)) valid.push(c);
+  }
+  return valid.find((c) => isAvaloniaPetRoot(c)) || valid[0] || '';
+}
+
+function pickStaticFallbackPetRoot(opts = {}) {
+  const provenanceRoot = opts.provenanceRoot !== undefined ? opts.provenanceRoot : discoverInstallProvenancePetRoot();
+  const siblingRoot = opts.siblingRoot !== undefined ? opts.siblingRoot : normalizePetRoot(DEFAULT_PROJECT_ROOT);
+  const cachedRoot = opts.cachedRoot !== undefined ? opts.cachedRoot : loadCachedPetRoot();
+  // Priority: install-provenance > sibling-repo > cached-root (avoid stale cache locking old directory)
+  const rawList = [
+    { root: normalizePetRoot(provenanceRoot), source: 'install-provenance' },
+    { root: normalizePetRoot(siblingRoot), source: 'sibling-repo' },
+    { root: normalizePetRoot(cachedRoot), source: 'cached-root' },
+  ];
+  const valid = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item.root) continue;
+    const key = item.root.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isValidPetRoot(item.root)) {
+      valid.push({ ...item, isAvalonia: isAvaloniaPetRoot(item.root) });
+    }
+  }
+  return valid.find((x) => x.isAvalonia) || valid[0] || null;
+}
+
 function discoverRunningPetCandidates() {
   return new Promise((resolve) => {
-    const script = "Get-CimInstance Win32_Process -Filter \"Name='OrcaPet.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath } | ForEach-Object { Write-Output ($_.ProcessId.ToString() + '|' + $_.ExecutablePath) }";
+    const script = "Get-CimInstance Win32_Process -Filter \"Name='OrcaPet.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath } | ForEach-Object { $ws = 0; $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p) { $ws = [Math]::Round($p.WorkingSet64 / 1MB, 1) }; Write-Output ($_.ProcessId.ToString() + '|' + $ws.ToString('F1', [System.Globalization.CultureInfo]::InvariantCulture) + '|' + $_.ExecutablePath) }";
     execFile('powershell.exe', ['-NoProfile', '-Command', script], { windowsHide: true, timeout: 4000 }, (err, stdout) => {
       if (err || !stdout) return resolve([]);
       const seen = new Set();
       const list = [];
       for (const rawLine of stdout.split(/\r?\n/)) {
         const line = rawLine.trim();
-        if (!line || !line.includes('|')) continue;
-        const idx = line.indexOf('|');
-        const pid = Number(line.slice(0, idx)) || null;
-        const exePath = line.slice(idx + 1).trim();
+        if (!line) continue;
+        const firstIdx = line.indexOf('|');
+        if (firstIdx <= 0) continue;
+        const secondIdx = line.indexOf('|', firstIdx + 1);
+        const pid = Number(line.slice(0, firstIdx)) || null;
+        let memoryMb = 0;
+        let exePath = '';
+        if (secondIdx > firstIdx) {
+          memoryMb = Number(line.slice(firstIdx + 1, secondIdx)) || 0;
+          exePath = line.slice(secondIdx + 1).trim();
+        } else {
+          exePath = line.slice(firstIdx + 1).trim();
+        }
+        if (!exePath) continue;
         const root = normalizePetRoot(exePath);
-        if (!root) continue;
+        if (!root || !isValidPetRoot(root)) continue;
         const key = root.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -352,6 +501,7 @@ function discoverRunningPetCandidates() {
           root,
           exePath: path.resolve(exePath),
           pid,
+          memoryMb,
           isAvalonia: isAvaloniaPetRoot(root),
         });
       }
@@ -498,10 +648,20 @@ export default async function activate(orca) {
   let lastItemsSyncAt = 0;
 
   let petChild = null;
+  let launchInFlight = null;
   let userRequestedStop = false;
   let crashCircuitOpen = false;
+  let isPersistingSettings = false;
   /** @type {number[]} */
   let crashTimestamps = [];
+
+  // Lightweight caches for instant panel getState (<5ms) without blocking on PowerShell/CLI
+  let cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: 0 };
+  let cachedSkins = { dir: '', sig: '', list: [] };
+  let cachedLatestCrash = { dir: '', checkedAt: 0, file: null };
+  let bgRefreshPromise = null;
+  let lastBgRefreshAt = 0;
+  const BG_REFRESH_THROTTLE_MS = 3000;
 
   /** @type {Map<string, { id: string; name: string; path: string; kind: string; hostId: string; hostLabel: string; unread: boolean }>} */
   const workspacesById = new Map();
@@ -653,69 +813,182 @@ export default async function activate(orca) {
     }
   }
 
+  function scanSkinsCached(skinsDir) {
+    if (!skinsDir) return [];
+    let sig = skinsDir;
+    try {
+      if (!fs.existsSync(skinsDir)) {
+        cachedSkins = { dir: skinsDir, sig: 'missing', list: [] };
+        return [];
+      }
+      const ovPath = getLocalOverridesPath(skinsDir);
+      let ovMtime = 0;
+      try { ovMtime = fs.statSync(ovPath).mtimeMs; } catch { /* ignore */ }
+      const entries = fs.readdirSync(skinsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort();
+      const parts = [String(ovMtime)];
+      for (const name of entries) {
+        let jMtime = 0;
+        try { jMtime = fs.statSync(path.join(skinsDir, name, 'skin.json')).mtimeMs; } catch { /* ignore */ }
+        parts.push(`${name}:${jMtime}`);
+      }
+      sig = parts.join('|');
+    } catch {
+      return cachedSkins.dir === skinsDir ? cachedSkins.list : [];
+    }
+    if (cachedSkins.dir === skinsDir && cachedSkins.sig === sig) {
+      return cachedSkins.list;
+    }
+    const list = scanSkins(skinsDir);
+    cachedSkins = { dir: skinsDir, sig, list };
+    return list;
+  }
+
+  function findLatestCrashCached(logsDir, force = false) {
+    if (!logsDir) return null;
+    const now = Date.now();
+    if (!force && cachedLatestCrash.dir === logsDir && now - cachedLatestCrash.checkedAt < 15000) {
+      return cachedLatestCrash.file;
+    }
+    const file = findLatestCrashLog(logsDir);
+    cachedLatestCrash = { dir: logsDir, checkedAt: now, file };
+    return file;
+  }
+
+  function syncCachedProcFromCandidates(candidates) {
+    const exePath = getPetExePath();
+    if (!exePath) {
+      cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
+      return;
+    }
+    const exeLower = path.resolve(exePath).toLowerCase();
+    const match = Array.isArray(candidates)
+      ? candidates.find((c) => c && c.exePath && c.exePath.toLowerCase() === exeLower)
+      : null;
+    if (match && match.pid) {
+      cachedProcInfo = {
+        running: true,
+        pid: match.pid,
+        memoryMb: Number(match.memoryMb) || 0,
+        checkedAt: Date.now(),
+      };
+    } else if (petChild && petChild.pid && !petChild.killed && petChild.exitCode === null) {
+      cachedProcInfo = {
+        running: true,
+        pid: petChild.pid,
+        memoryMb: cachedProcInfo.memoryMb || 0,
+        checkedAt: Date.now(),
+      };
+    } else {
+      cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
+    }
+  }
+
+  function refreshRuntimeState(force = false) {
+    if (disposed) return Promise.resolve();
+    const now = Date.now();
+    if (bgRefreshPromise) return bgRefreshPromise;
+    if (!force && now - lastBgRefreshAt < BG_REFRESH_THROTTLE_MS) {
+      return Promise.resolve();
+    }
+    lastBgRefreshAt = now;
+    bgRefreshPromise = (async () => {
+      try {
+        const candidates = await discoverRunningPetCandidates();
+        if (disposed) return;
+        await resolvePaths(true, candidates);
+        syncCachedProcFromCandidates(candidates);
+      } catch (err) {
+        orca.log(`[pet-state-bridge] background refresh failed: ${err && err.message ? err.message : String(err)}`);
+      } finally {
+        bgRefreshPromise = null;
+      }
+    })();
+    return bgRefreshPromise;
+  }
+
   async function launchPet(reason) {
     if (disposed) return { started: false, reason: 'disposed' };
-    const exe = getPetExePath();
-    if (!exe || !fs.existsSync(exe)) {
-      orca.log(`[pet-state-bridge] OrcaPet.exe not found under plugin project bin/`);
-      return { started: false, reason: 'exe_missing' };
-    }
-
-    const existing = await queryPetProcessInfo(exe);
-    if (existing.running) {
-      return { started: true, alreadyRunning: true, pid: existing.pid };
-    }
-
-    userRequestedStop = false;
-    try {
-      const child = spawn(exe, [], {
-        cwd: getBinDir(),
-        detached: false,
-        windowsHide: false,
-        stdio: 'ignore',
-      });
-      petChild = child;
-      orca.log(`[pet-state-bridge] launched OrcaPet.exe (${reason}) pid=${child.pid}`);
-
-      child.on('exit', async (code) => {
-        if (petChild === child) petChild = null;
-        if (disposed) return;
-
-        if (userRequestedStop || code === 0) {
-          orca.log(`[pet-state-bridge] OrcaPet exited normally (code=${code}), not restarting.`);
-          return;
+    if (launchInFlight) return launchInFlight;
+    launchInFlight = (async () => {
+      try {
+        if (!getPetExePath()) {
+          await resolvePaths(true);
+        }
+        const exe = getPetExePath();
+        if (!exe || !fs.existsSync(exe)) {
+          orca.log(`[pet-state-bridge] OrcaPet.exe not found (petRoot="${resolvedPetRoot || '(unresolved)'}", source="${petRootSource}")`);
+          return { started: false, reason: 'exe_missing' };
         }
 
-        const now = Date.now();
-        crashTimestamps = crashTimestamps.filter((ts) => now - ts <= CRASH_WINDOW_MS);
-        crashTimestamps.push(now);
+        ensureCfgStatePathAligned();
 
-        if (crashTimestamps.length > MAX_CRASHES_IN_WINDOW) {
-          crashCircuitOpen = true;
-          const latestLog = findLatestCrashLog(getLogsDir()) || getLogsDir();
-          orca.log(`[pet-state-bridge] crash limit reached (${crashTimestamps.length} in 10m), stopping auto-restart.`);
-          await notifyUser(
-            'Orca Pet 异常退出过多',
-            `10 分钟内异常退出超过 ${MAX_CRASHES_IN_WINDOW} 次，已停止自动重启。日志：${latestLog}`,
-          );
-          return;
+        const existing = await queryPetProcessInfo(exe);
+        if (existing.running) {
+          cachedProcInfo = { running: true, pid: existing.pid, memoryMb: existing.memoryMb || 0, checkedAt: Date.now() };
+          return { started: true, alreadyRunning: true, pid: existing.pid };
         }
 
-        orca.log(`[pet-state-bridge] OrcaPet crashed (code=${code}), restarting in 2s (${crashTimestamps.length}/${MAX_CRASHES_IN_WINDOW})...`);
-        if (restartTimer) clearTimeout(restartTimer);
-        restartTimer = setTimeout(() => {
-          restartTimer = null;
-          if (!disposed && !userRequestedStop) {
-            void launchPet('crash-recovery');
+        userRequestedStop = false;
+        const child = spawn(exe, [], {
+          cwd: getBinDir(),
+          detached: false,
+          windowsHide: false,
+          stdio: 'ignore',
+        });
+        petChild = child;
+        cachedProcInfo = { running: true, pid: child.pid || null, memoryMb: 0, checkedAt: Date.now() };
+        orca.log(`[pet-state-bridge] launched OrcaPet.exe (${reason}) pid=${child.pid}`);
+
+        child.on('exit', async (code) => {
+          if (petChild === child) {
+            petChild = null;
+            cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
+            cachedLatestCrash.checkedAt = 0;
           }
-        }, 2000);
-      });
+          if (disposed) return;
 
-      return { started: true, pid: child.pid };
-    } catch (err) {
-      orca.log(`[pet-state-bridge] spawn OrcaPet failed: ${err && err.message ? err.message : String(err)}`);
-      return { started: false, reason: String(err) };
-    }
+          if (userRequestedStop || code === 0) {
+            orca.log(`[pet-state-bridge] OrcaPet exited normally (code=${code}), not restarting.`);
+            return;
+          }
+
+          const now = Date.now();
+          crashTimestamps = crashTimestamps.filter((ts) => now - ts <= CRASH_WINDOW_MS);
+          crashTimestamps.push(now);
+
+          if (crashTimestamps.length > MAX_CRASHES_IN_WINDOW) {
+            crashCircuitOpen = true;
+            const latestLog = findLatestCrashCached(getLogsDir(), true) || getLogsDir();
+            orca.log(`[pet-state-bridge] crash limit reached (${crashTimestamps.length} in 10m), stopping auto-restart.`);
+            await notifyUser(
+              'Orca Pet 异常退出过多',
+              `10 分钟内异常退出超过 ${MAX_CRASHES_IN_WINDOW} 次，已停止自动重启。日志：${latestLog}`,
+            );
+            return;
+          }
+
+          orca.log(`[pet-state-bridge] OrcaPet crashed (code=${code}), restarting in 2s (${crashTimestamps.length}/${MAX_CRASHES_IN_WINDOW})...`);
+          if (restartTimer) clearTimeout(restartTimer);
+          restartTimer = setTimeout(() => {
+            restartTimer = null;
+            if (!disposed && !userRequestedStop) {
+              void launchPet('crash-recovery');
+            }
+          }, 2000);
+        });
+
+        return { started: true, pid: child.pid };
+      } catch (err) {
+        orca.log(`[pet-state-bridge] launchPet failed: ${err && err.message ? err.message : String(err)}`);
+        return { started: false, reason: err && err.message ? err.message : String(err) };
+      } finally {
+        launchInFlight = null;
+      }
+    })();
+    return launchInFlight;
   }
 
   async function stopPetByUser() {
@@ -731,21 +1004,70 @@ export default async function activate(orca) {
     }
     await killPetProcess(pid, getPetExePath());
     petChild = null;
+    cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
     return { stopped: true };
   }
 
-  async function resolvePaths(preferDiscovery = true) {
+  function ensureCfgStatePathAligned() {
+    if (!resolvedPetRoot || !stateFilePath) return false;
+    const cfgPath = getCfgPath();
+    if (!cfgPath) return false;
+    try {
+      const cfg = parseCfg(cfgPath);
+      const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
+      const targetState = path.resolve(stateFilePath);
+      const currentPetState = cfg.StateFilePath && cfg.StateFilePath.trim()
+        ? path.resolve(cfg.StateFilePath.trim())
+        : defaultForRoot;
+      if (currentPetState.toLowerCase() === targetState.toLowerCase()) {
+        return false;
+      }
+      const desiredCfgVal = targetState.toLowerCase() === defaultForRoot.toLowerCase()
+        ? ''
+        : targetState;
+      writeCfg(cfgPath, { StateFilePath: desiredCfgVal });
+      orca.log(`[pet-state-bridge] aligned cfg StateFilePath -> ${targetState}`);
+      return true;
+    } catch (err) {
+      orca.log(`[pet-state-bridge] align cfg StateFilePath failed: ${err && err.message ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  async function persistHealedSettings(nextRoot, nextStateCfg) {
+    if (!nextRoot || !orca.settings || typeof orca.settings.set !== 'function') return;
+    if (isPersistingSettings) return;
+    isPersistingSettings = true;
+    try {
+      await orca.settings.set({
+        petRoot: nextRoot,
+        stateFilePath: nextStateCfg || '',
+      });
+      configuredPetRoot = nextRoot;
+      configuredStateFilePath = nextStateCfg || '';
+    } catch {
+      // non-fatal if host restricts settings.set
+    } finally {
+      isPersistingSettings = false;
+    }
+  }
+
+  async function resolvePaths(preferDiscovery = true, prediscoveredCandidates = null) {
     let nextRoot = '';
     let source = 'unresolved';
+    let discardedOldRoot = '';
     discoveredCandidates = [];
 
-    const candidates = preferDiscovery ? await discoverRunningPetCandidates() : [];
+    const candidates = Array.isArray(prediscoveredCandidates)
+      ? prediscoveredCandidates
+      : (preferDiscovery ? await discoverRunningPetCandidates() : []);
     discoveredCandidates = candidates;
     const runningAvalonia = candidates.filter((c) => c.isAvalonia);
+    const staticFallback = pickStaticFallbackPetRoot();
 
     if (configuredPetRoot) {
       const candidate = normalizePetRoot(configuredPetRoot);
-      const hasExe = Boolean(candidate && fs.existsSync(path.join(candidate, 'bin', 'OrcaPet.exe')));
+      const hasExe = isValidPetRoot(candidate);
       const isAv = Boolean(hasExe && isAvaloniaPetRoot(candidate));
 
       if (hasExe && isAv) {
@@ -755,6 +1077,7 @@ export default async function activate(orca) {
         const dropReason = !hasExe
           ? 'missing bin/OrcaPet.exe'
           : 'non-Avalonia directory (missing OrcaPet.Core.dll / Avalonia.Base.dll)';
+        discardedOldRoot = candidate;
         if (runningAvalonia.length === 1) {
           nextRoot = runningAvalonia[0].root;
           source = 'running-process-avalonia';
@@ -762,11 +1085,16 @@ export default async function activate(orca) {
         } else if (runningAvalonia.length > 1) {
           source = 'multiple-candidates';
           orca.log(`[pet-state-bridge] discarding configured petRoot="${candidate}" (${dropReason}); found ${runningAvalonia.length} running Avalonia candidates.`);
+        } else if (staticFallback && staticFallback.isAvalonia) {
+          nextRoot = staticFallback.root;
+          source = staticFallback.source;
+          orca.log(`[pet-state-bridge] discarding configured petRoot="${candidate}" (${dropReason}); auto-corrected to ${source} root="${nextRoot}".`);
         } else if (hasExe) {
-          // No running Avalonia found; keep valid non-Avalonia setting only as last resort and log why
+          // No Avalonia found anywhere; keep valid non-Avalonia setting only as last resort
           nextRoot = candidate;
           source = 'setting';
-          orca.log(`[pet-state-bridge] configured petRoot="${candidate}" is non-Avalonia, keeping as fallback since no running Avalonia instance was found.`);
+          discardedOldRoot = '';
+          orca.log(`[pet-state-bridge] configured petRoot="${candidate}" is non-Avalonia, keeping as fallback since no Avalonia instance was found.`);
         } else {
           orca.log(`[pet-state-bridge] discarding invalid configured petRoot="${candidate}" (${dropReason}).`);
         }
@@ -777,6 +1105,8 @@ export default async function activate(orca) {
       if (runningAvalonia.length === 1) {
         nextRoot = runningAvalonia[0].root;
         source = candidates.length > 1 ? 'running-process-avalonia' : 'running-process';
+      } else if (runningAvalonia.length > 1) {
+        source = 'multiple-candidates';
       } else if (candidates.length === 1) {
         nextRoot = candidates[0].root;
         source = 'running-process';
@@ -785,20 +1115,42 @@ export default async function activate(orca) {
       }
     }
 
-    if (!nextRoot && source !== 'multiple-candidates' && fs.existsSync(path.join(DEFAULT_PROJECT_ROOT, 'bin', 'OrcaPet.exe'))) {
-      nextRoot = DEFAULT_PROJECT_ROOT;
-      source = 'sibling-repo';
+    if (!nextRoot && source !== 'multiple-candidates' && staticFallback) {
+      nextRoot = staticFallback.root;
+      source = staticFallback.source;
     }
 
     resolvedPetRoot = nextRoot;
     petRootSource = source;
 
-    if (configuredStateFilePath) {
-      stateFilePath = path.resolve(configuredStateFilePath);
+    let effectiveConfiguredState = configuredStateFilePath;
+    if (effectiveConfiguredState) {
+      const resolvedCfgState = path.resolve(effectiveConfiguredState);
+      const insideDiscardedOld = Boolean(
+        discardedOldRoot
+        && resolvedCfgState.toLowerCase().startsWith(`${discardedOldRoot.toLowerCase()}${path.sep}`),
+      );
+      const parentExists = fs.existsSync(path.dirname(resolvedCfgState));
+      if (insideDiscardedOld || !parentExists) {
+        orca.log(`[pet-state-bridge] ignoring stale stateFilePath="${resolvedCfgState}" (${insideDiscardedOld ? 'under discarded petRoot' : 'parent directory missing'}).`);
+        effectiveConfiguredState = '';
+        if (insideDiscardedOld) {
+          configuredStateFilePath = '';
+        }
+      }
+    }
+
+    if (effectiveConfiguredState) {
+      stateFilePath = path.resolve(effectiveConfiguredState);
     } else if (resolvedPetRoot) {
       stateFilePath = path.join(resolvedPetRoot, 'state.json');
     } else {
       stateFilePath = '';
+    }
+
+    // Only cache explicit setting or install-provenance; never pin empty settings on passive discovery
+    if (resolvedPetRoot && (source === 'setting' || source === 'install-provenance')) {
+      saveCachedPetRoot(resolvedPetRoot);
     }
 
     const statsPath = getDailyStatsPath();
@@ -807,7 +1159,7 @@ export default async function activate(orca) {
     }
   }
 
-  async function loadSettings() {
+  async function loadSettings(preferDiscovery = true) {
     try {
       const res = await orca.settings.get();
       configuredPetRoot = res && typeof res.petRoot === 'string' ? res.petRoot.trim() : '';
@@ -822,7 +1174,7 @@ export default async function activate(orca) {
       configuredStateFilePath = '';
       remoteEnvironments = [];
     }
-    await resolvePaths(true);
+    await resolvePaths(preferDiscovery);
   }
 
   function writeStateAtomic() {
@@ -1262,14 +1614,19 @@ export default async function activate(orca) {
     return null;
   }
 
-  await loadSettings();
+  await loadSettings(false);
 
   const disposables = [];
 
   if (orca.panels && typeof orca.panels.handle === 'function') {
-    orca.panels.handle('pet.getState', async () => {
-      // Re-validate petRoot on panel refresh so stale WPF setting or late-started Avalonia pet self-heals immediately
-      await resolvePaths(true);
+    orca.panels.handle('pet.getState', async (input) => {
+      const wantSyncRefresh = Boolean(input && typeof input === 'object' && input.refresh === true);
+      if (wantSyncRefresh) {
+        await refreshRuntimeState(true);
+      } else {
+        // Trigger lightweight background refresh without blocking panel RPC
+        void refreshRuntimeState(false);
+      }
       ensureTodayStats();
 
       // Single resolved root snapshot used consistently for process, cfg, skins, logs, and paths
@@ -1281,8 +1638,13 @@ export default async function activate(orca) {
       const logsDir = activeRoot ? path.join(activeRoot, 'logs') : '';
 
       const cfg = cfgPath ? parseCfg(cfgPath) : parseCfg('');
-      const proc = exePath && fs.existsSync(exePath)
-        ? await queryPetProcessInfo(exePath)
+      const hasExe = Boolean(exePath && fs.existsSync(exePath));
+      const proc = hasExe
+        ? {
+          running: Boolean(cachedProcInfo.running),
+          pid: cachedProcInfo.pid,
+          memoryMb: Number(cachedProcInfo.memoryMb) || 0,
+        }
         : { running: false, pid: null, memoryMb: 0 };
 
       if (!proc.running) {
@@ -1290,7 +1652,7 @@ export default async function activate(orca) {
           proc.reason = petRootSource === 'multiple-candidates'
             ? '检测到多个宠物候选，请在下方选择'
             : '未解析到宠物安装目录';
-        } else if (!fs.existsSync(exePath)) {
+        } else if (!hasExe) {
           proc.reason = `找不到 exe（${exePath}）`;
         } else {
           const other = discoveredCandidates.find(
@@ -1302,17 +1664,17 @@ export default async function activate(orca) {
         }
       }
 
-      const skins = skinsDir ? scanSkins(skinsDir) : [];
-      const latestCrash = logsDir ? findLatestCrashLog(logsDir) : null;
+      const skins = skinsDir ? scanSkinsCached(skinsDir) : [];
+      const latestCrash = logsDir ? findLatestCrashCached(logsDir, wantSyncRefresh) : null;
       const defaultStateForRoot = activeRoot ? path.join(activeRoot, 'state.json') : '';
       const petStatePath = cfg.StateFilePath && cfg.StateFilePath.trim()
         ? path.resolve(cfg.StateFilePath.trim())
         : (defaultStateForRoot ? path.resolve(defaultStateForRoot) : '');
       const pluginStatePath = stateFilePath ? path.resolve(stateFilePath) : '';
       const statePathMismatch = Boolean(
-        !activeRoot || (petStatePath && pluginStatePath && petStatePath.toLowerCase() !== pluginStatePath.toLowerCase()),
+        activeRoot && petStatePath && pluginStatePath && petStatePath.toLowerCase() !== pluginStatePath.toLowerCase(),
       )
-        ? { pluginPath: pluginStatePath || '(未定位)', petPath: petStatePath || '(未定位)' }
+        ? { pluginPath: pluginStatePath, petPath: petStatePath }
         : null;
 
       return {
@@ -1335,6 +1697,7 @@ export default async function activate(orca) {
         },
         paths: {
           petRoot: activeRoot || configuredPetRoot || '',
+          petRootResolved: Boolean(activeRoot),
           petRootSource,
           candidates: discoveredCandidates,
           stateFilePath: pluginStatePath,
@@ -1389,22 +1752,9 @@ export default async function activate(orca) {
         };
       }
 
-      if (orca.settings && typeof orca.settings.set === 'function') {
-        try {
-          await orca.settings.set({
-            petRoot: resolvedPetRoot,
-            stateFilePath: configuredStateFilePath || '',
-          });
-        } catch {
-          // some Orca versions may restrict settings.set; still align cfg & runtime paths
-        }
-      }
-
-      const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
-      const cfgStateVal = path.resolve(stateFilePath).toLowerCase() === defaultForRoot.toLowerCase()
-        ? ''
-        : stateFilePath;
-      writeCfg(getCfgPath(), { StateFilePath: cfgStateVal });
+      await persistHealedSettings(resolvedPetRoot, configuredStateFilePath || '');
+      saveCachedPetRoot(resolvedPetRoot);
+      ensureCfgStatePathAligned();
       writeStateAtomic();
 
       return {
@@ -1455,8 +1805,14 @@ export default async function activate(orca) {
       if (!getCfgPath()) {
         return { ok: false, error: 'pet_root_unresolved' };
       }
-      writeCfg(getCfgPath(), updates);
-      return { ok: true };
+      try {
+        writeCfg(getCfgPath(), updates);
+        return { ok: true };
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        orca.log(`[pet-state-bridge] saveSettings writeCfg failed: ${msg}`);
+        return { ok: false, error: msg };
+      }
     });
 
     orca.panels.handle('pet.updateSkinMapping', async (input) => {
@@ -1467,19 +1823,26 @@ export default async function activate(orca) {
       }
       const skinsDir = getSkinsDir();
       if (!skinsDir) return { ok: false, error: 'pet_root_unresolved' };
-      const overrides = loadLocalSkinOverrides(skinsDir);
-      const parts = forText
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (parts.length === 0) {
-        delete overrides[skinId];
-      } else {
-        overrides[skinId] = parts;
+      try {
+        const overrides = loadLocalSkinOverrides(skinsDir);
+        const parts = forText
+          .split(/[,，]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length === 0) {
+          delete overrides[skinId];
+        } else {
+          overrides[skinId] = parts;
+        }
+        saveLocalSkinOverrides(skinsDir, overrides);
+        cachedSkins.sig = '';
+        writeCfg(getCfgPath(), { ReloadSkins: '1' });
+        return { ok: true, file: getLocalOverridesPath(skinsDir) };
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        orca.log(`[pet-state-bridge] updateSkinMapping failed: ${msg}`);
+        return { ok: false, error: msg };
       }
-      saveLocalSkinOverrides(skinsDir, overrides);
-      writeCfg(getCfgPath(), { ReloadSkins: '1' });
-      return { ok: true, file: getLocalOverridesPath(skinsDir) };
     });
 
     orca.panels.handle('pet.control', async (input) => {
@@ -1500,19 +1863,21 @@ export default async function activate(orca) {
       if (action === 'resetPosition') {
         if (!getCfgPath()) await resolvePaths(true);
         if (!getCfgPath()) return { ok: false, error: 'pet_root_unresolved' };
-        writeCfg(getCfgPath(), { ResetPosition: '1' });
-        return { ok: true };
+        try {
+          writeCfg(getCfgPath(), { ResetPosition: '1' });
+          return { ok: true };
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          orca.log(`[pet-state-bridge] resetPosition failed: ${msg}`);
+          return { ok: false, error: msg };
+        }
       }
       if (action === 'syncStatePath') {
         if (!resolvedPetRoot) await resolvePaths(true);
         if (!resolvedPetRoot) return { ok: false, error: 'pet_root_unresolved' };
-        const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
-        const val = path.resolve(stateFilePath).toLowerCase() === defaultForRoot.toLowerCase()
-          ? ''
-          : stateFilePath;
-        writeCfg(getCfgPath(), { StateFilePath: val });
+        const aligned = ensureCfgStatePathAligned();
         writeStateAtomic();
-        return { ok: true };
+        return { ok: true, aligned };
       }
       return { ok: false, error: 'unknown_action' };
     });
@@ -1521,14 +1886,9 @@ export default async function activate(orca) {
   if (orca.settings && typeof orca.settings.onDidChange === 'function') {
     disposables.push(
       orca.settings.onDidChange(async () => {
-        await loadSettings();
-        if (resolvedPetRoot && getCfgPath()) {
-          const defaultForRoot = path.resolve(path.join(resolvedPetRoot, 'state.json'));
-          const val = stateFilePath && path.resolve(stateFilePath).toLowerCase() !== defaultForRoot.toLowerCase()
-            ? stateFilePath
-            : '';
-          writeCfg(getCfgPath(), { StateFilePath: val });
-        }
+        if (isPersistingSettings) return;
+        await loadSettings(true);
+        ensureCfgStatePathAligned();
         writeStateAtomic();
       }),
     );
@@ -1740,8 +2100,6 @@ export default async function activate(orca) {
     }),
   );
 
-  await initialSync();
-
   // Adaptive attention sync: 20s only while unread/needs-you exist (so reading in Orca/WeChat clears promptly),
   // otherwise 120s for remote host / background items (keeps idle CPU ~0%)
   function scheduleAttentionSync() {
@@ -1781,13 +2139,34 @@ export default async function activate(orca) {
       }
     }, intervalMs);
   }
-  scheduleAttentionSync();
-  scheduleRemotePoll();
 
-  const cfg = getCfgPath() ? parseCfg(getCfgPath()) : parseCfg('');
-  if (resolvedPetRoot && parseBool(cfg.AutoStart, true)) {
-    void launchPet('orca-autostart');
+  // Run slow process discovery, auto-start, and initial CLI/workspace sync asynchronously
+  // so activate() returns immediately and never trips Orca's 10s worker-ready timeout.
+  async function startupBootstrap() {
+    try {
+      if (disposed) return;
+      await refreshRuntimeState(true);
+      if (disposed) return;
+      if (resolvedPetRoot) {
+        ensureCfgStatePathAligned();
+        const cfg = getCfgPath() ? parseCfg(getCfgPath()) : parseCfg('');
+        if (parseBool(cfg.AutoStart, true) && process.env.ORCA_PET_DISABLE_AUTOSTART !== '1') {
+          await launchPet('orca-autostart');
+        }
+      } else {
+        orca.log('[pet-state-bridge] petRoot unresolved on startup; waiting for manual align or running OrcaPet.exe.');
+      }
+      await initialSync();
+    } catch (err) {
+      orca.log(`[pet-state-bridge] startupBootstrap failed: ${err && err.message ? err.message : String(err)}`);
+    } finally {
+      if (!disposed) {
+        scheduleAttentionSync();
+        scheduleRemotePoll();
+      }
+    }
   }
+  void startupBootstrap();
 
   return {
     dispose() {
@@ -1819,3 +2198,13 @@ export default async function activate(orca) {
     },
   };
 }
+
+export {
+  normalizePetRoot,
+  isValidPetRoot,
+  isAvaloniaPetRoot,
+  discoverInstallProvenancePetRoot,
+  pickStaticFallbackPetRoot,
+  parseCfg,
+  writeCfg,
+};

@@ -62,6 +62,7 @@
   let toastTimer = null;
   let autoRefreshTimer = null;
   let isLoadingState = false;
+  let lastMutationAt = 0;
   let dailyReportText = '';
   let lastProcSig = '';
   let lastSkinsSig = '';
@@ -100,13 +101,21 @@
   }
 
   async function saveCfg(patch, msg) {
-    const res = await rpc('pet.saveSettings', patch);
-    if (res && res.ok === false) {
-      showNotice('未定位到宠物目录，请先在「路径与同步」填写目录并点一键对齐');
+    lastMutationAt = Date.now();
+    if (msg) showNotice(msg);
+    try {
+      const res = await rpc('pet.saveSettings', patch);
+      if (res && res.ok === false) {
+        showNotice(res.error === 'pet_root_unresolved'
+          ? '未定位到宠物目录，请先在「路径与同步」填写目录并点一键对齐'
+          : `保存失败：${res.error || '请检查目录权限'}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      showNotice(`保存失败：${err && err.message ? err.message : String(err)}`);
       return false;
     }
-    if (msg) showNotice(msg);
-    return true;
   }
 
   function applyPanelTheme(mode) {
@@ -136,7 +145,8 @@
     }
 
     const paths = state.paths || {};
-    const curPetRoot = String(paths.petRoot || '');
+    const isRootResolved = paths.petRootResolved !== undefined ? Boolean(paths.petRootResolved) : Boolean(paths.petRoot);
+    const curPetRoot = isRootResolved ? String(paths.petRoot || '') : '';
     const curProcSig = `${Boolean(proc.running)}|${proc.pid || ''}|${curPetRoot}|${Boolean(state.crashCircuitOpen)}`;
     if (lastProcSig && curProcSig !== lastProcSig) {
       flashStatusLine();
@@ -145,14 +155,37 @@
 
     const crashBox = $('crashBox');
     clearChildren(crashBox);
-    if (state.statePathMismatch) {
+    if (!isRootResolved) {
       crashBox.style.display = 'block';
-      crashBox.appendChild(el('div', null, '状态文件路径不一致：插件与宠物 cfg 指向不同文件，可能导致不同步。'));
+      crashBox.appendChild(el(
+        'div',
+        null,
+        paths.petRootSource === 'multiple-candidates'
+          ? '检测到多个运行中的宠物实例，请在下方「路径与同步」选择目标目录。'
+          : '尚未定位宠物安装目录：请在下方「路径与同步」填写含 bin\\OrcaPet.exe 的目录并点「一键对齐」，或手动启动宠物后点「刷新」。',
+      ));
+    } else if (state.statePathMismatch) {
+      crashBox.style.display = 'block';
+      crashBox.appendChild(el(
+        'div',
+        null,
+        `状态文件路径不一致：插件写入 ${state.statePathMismatch.pluginPath}，宠物 cfg 指向 ${state.statePathMismatch.petPath}。`,
+      ));
       const syncBtn = el('button', { style: 'margin-top:5px;' }, '一键对齐到插件路径');
       syncBtn.addEventListener('click', async () => {
-        await rpc('pet.control', { action: 'syncStatePath' });
-        showNotice('已对齐 StateFilePath，请重启宠物生效');
-        await loadState();
+        try {
+          const res = await rpc('pet.control', { action: 'syncStatePath' });
+          if (res && res.ok && res.aligned) {
+            showNotice('已对齐 StateFilePath，请重启宠物生效');
+          } else if (res && res.ok) {
+            showNotice('对齐未写入：请检查 orca-pet.cfg 权限或是否只读');
+          } else {
+            showNotice('对齐失败：未定位到宠物目录');
+          }
+        } catch (err) {
+          showNotice(`对齐失败：${err && err.message ? err.message : String(err)}`);
+        }
+        await loadState(false, true);
       });
       crashBox.appendChild(syncBtn);
     } else if (state.latestCrash) {
@@ -165,12 +198,17 @@
     setInputIfNotFocused('inpPetRoot', paths.petRoot || '');
     setInputIfNotFocused('inpStatePath', paths.stateFilePath || '');
     const pathHint = $('pathStatusHint');
-    if (paths.petRoot) {
-      const srcLabel = paths.petRootSource === 'setting'
-        ? '手动配置'
-        : (paths.petRootSource === 'running-process-avalonia'
-          ? '自动发现（优先 Avalonia）'
-          : (paths.petRootSource === 'running-process' ? '自动发现运行中进程' : '同级目录'));
+    if (isRootResolved) {
+      const sourceLabels = {
+        setting: '手动配置',
+        'running-process-avalonia': '自动发现（优先 Avalonia）',
+        'running-process': '自动发现运行中进程',
+        'cached-root': '上次已对齐目录',
+        'install-provenance': '插件安装来源目录',
+        'sibling-repo': '同级目录',
+        unresolved: '未定位',
+      };
+      const srcLabel = sourceLabels[paths.petRootSource] || '自动推导';
       pathHint.textContent = paths.isAligned
         ? `已对齐（来源：${srcLabel}）`
         : `待对齐（来源：${srcLabel}，点击右上角「一键对齐」写入同一路径）`;
@@ -268,9 +306,15 @@
         card.appendChild(el('div', { class: 'skin-name' }, skin.displayName || skin.id));
         card.appendChild(el('div', { class: 'skin-tag' }, skin.forText || '手动皮肤'));
 
+        card.setAttribute('data-skin-id', skin.id);
         card.addEventListener('click', async () => {
-          await saveCfg({ skinId: skin.id }, `已切换皮肤：${skin.displayName || skin.id}`);
-          await loadState();
+          // Optimistic highlight for instant response (<16ms)
+          grid.querySelectorAll('.skin-card').forEach((c) => {
+            c.classList.toggle('active', c.getAttribute('data-skin-id') === skin.id);
+          });
+          lastSkinsSig = '';
+          const ok = await saveCfg({ skinId: skin.id }, `已切换皮肤：${skin.displayName || skin.id}`);
+          if (!ok) void loadState(true);
         });
         grid.appendChild(card);
 
@@ -279,9 +323,13 @@
         const inp = el('input', { type: 'text', placeholder: '留空 / bot:名 / workspace:名' });
         inp.value = skin.forText || '';
         inp.addEventListener('change', async () => {
-          await rpc('pet.updateSkinMapping', { skinId: skin.id, forText: inp.value });
-          showNotice(`已保存 ${skin.displayName || skin.id} 映射`);
-          await loadState();
+          try {
+            const res = await rpc('pet.updateSkinMapping', { skinId: skin.id, forText: inp.value });
+            showNotice(res && res.ok ? `已保存 ${skin.displayName || skin.id} 映射` : `保存映射失败：${(res && res.error) || '请重试'}`);
+          } catch (err) {
+            showNotice(`保存映射失败：${err && err.message ? err.message : String(err)}`);
+          }
+          void loadState(true);
         });
         row.appendChild(inp);
         mapList.appendChild(row);
@@ -289,11 +337,15 @@
     }
   }
 
-  async function loadState(silent = false) {
-    if (isLoadingState) return;
+  async function loadState(silent = false, forceRefresh = false) {
+    if (isLoadingState && !forceRefresh) return;
     isLoadingState = true;
+    const reqStartedAt = Date.now();
     try {
-      const state = await rpc('pet.getState');
+      const state = await rpc('pet.getState', forceRefresh ? { refresh: true } : {});
+      if (silent && lastMutationAt > reqStartedAt) {
+        return;
+      }
       render(state);
     } catch (err) {
       if (!silent) {
@@ -331,25 +383,71 @@
   });
   window.addEventListener('beforeunload', stopAutoRefresh);
 
-  $('btnRefresh').addEventListener('click', loadState);
-  $('btnStart').addEventListener('click', async () => { await rpc('pet.control', { action: 'start' }); showNotice('已发送启动指令'); setTimeout(loadState, 600); });
-  $('btnRestart').addEventListener('click', async () => { await rpc('pet.control', { action: 'restart' }); showNotice('正在重启宠物'); setTimeout(loadState, 900); });
-  $('btnStop').addEventListener('click', async () => { await rpc('pet.control', { action: 'stop' }); showNotice('已退出宠物'); setTimeout(loadState, 500); });
+  $('btnRefresh').addEventListener('click', () => loadState(false, true));
+  $('btnStart').addEventListener('click', async () => {
+    showNotice('正在启动宠物…');
+    try {
+      const res = await rpc('pet.control', { action: 'start' });
+      if (res && res.started) {
+        showNotice(res.alreadyRunning ? `宠物已在运行（PID ${res.pid || '?'}）` : '已发送启动指令');
+      } else if (res && res.reason === 'exe_missing') {
+        showNotice('未找到 OrcaPet.exe，请先在「路径与同步」填写目录并点「一键对齐」');
+      } else {
+        showNotice(`启动失败：${(res && res.reason) || '请检查目录与日志'}`);
+      }
+    } catch (err) {
+      showNotice(`启动失败：${err && err.message ? err.message : String(err)}`);
+    }
+    setTimeout(() => loadState(true, true), 500);
+  });
+  $('btnRestart').addEventListener('click', async () => {
+    showNotice('正在重启宠物…');
+    try {
+      const res = await rpc('pet.control', { action: 'restart' });
+      if (res && res.started) {
+        showNotice('正在重启宠物');
+      } else if (res && res.reason === 'exe_missing') {
+        showNotice('未找到 OrcaPet.exe，请先在「路径与同步」填写目录并点「一键对齐」');
+      } else {
+        showNotice(`重启失败：${(res && res.reason) || '请检查目录与日志'}`);
+      }
+    } catch (err) {
+      showNotice(`重启失败：${err && err.message ? err.message : String(err)}`);
+    }
+    setTimeout(() => loadState(true, true), 800);
+  });
+  $('btnStop').addEventListener('click', async () => {
+    try {
+      await rpc('pet.control', { action: 'stop' });
+      showNotice('已退出宠物');
+    } catch (err) {
+      showNotice(`退出失败：${err && err.message ? err.message : String(err)}`);
+    }
+    setTimeout(() => loadState(true, true), 400);
+  });
   $('btnResetPos').addEventListener('click', async () => {
-    const res = await rpc('pet.control', { action: 'resetPosition' });
-    showNotice(res && res.ok ? '已复位到右下角' : '未定位到宠物目录，请先在「路径与同步」一键对齐');
+    try {
+      const res = await rpc('pet.control', { action: 'resetPosition' });
+      showNotice(res && res.ok ? '已复位到右下角' : '未定位到宠物目录，请先在「路径与同步」一键对齐');
+    } catch (err) {
+      showNotice(`复位失败：${err && err.message ? err.message : String(err)}`);
+    }
   });
 
   $('btnAlignPaths').addEventListener('click', async () => {
-    const res = await rpc('pet.alignPaths', {
-      petRoot: $('inpPetRoot').value.trim(),
-      stateFilePath: $('inpStatePath').value.trim(),
-    });
-    if (res && res.ok) {
-      showNotice(res.message || '路径已对齐并同步写入 cfg');
-      await loadState();
-    } else {
-      showNotice((res && res.error) || '路径对齐失败，请检查目录');
+    try {
+      const res = await rpc('pet.alignPaths', {
+        petRoot: $('inpPetRoot').value.trim(),
+        stateFilePath: $('inpStatePath').value.trim(),
+      });
+      if (res && res.ok) {
+        showNotice(res.message || '路径已对齐并同步写入 cfg');
+        await loadState(false, true);
+      } else {
+        showNotice((res && res.error) || '路径对齐失败，请检查目录');
+      }
+    } catch (err) {
+      showNotice(`路径对齐失败：${err && err.message ? err.message : String(err)}`);
     }
   });
 
@@ -362,24 +460,38 @@
     }
   });
 
-  $('chkPrivacyMode').addEventListener('change', (e) => saveCfg({ privacyMode: e.target.checked }, e.target.checked ? '已开启隐私打码' : '已关闭隐私打码'));
-  $('chkAutoDnd').addEventListener('change', (e) => saveCfg({ autoDndFullscreen: e.target.checked }, '已更新全屏勿扰'));
-  $('chkManualDnd').addEventListener('change', (e) => saveCfg({ manualDnd: e.target.checked }, e.target.checked ? '已开启勿扰' : '已关闭勿扰'));
+  function bindCheckbox(id, key, onMsg, offMsg) {
+    const node = $(id);
+    if (!node) return;
+    node.addEventListener('change', async (e) => {
+      const checked = e.target.checked;
+      const msg = offMsg ? (checked ? onMsg : offMsg) : onMsg;
+      const ok = await saveCfg({ [key]: checked }, msg);
+      if (!ok) e.target.checked = !checked;
+    });
+  }
+
+  bindCheckbox('chkPrivacyMode', 'privacyMode', '已开启隐私打码', '已关闭隐私打码');
+  bindCheckbox('chkAutoDnd', 'autoDndFullscreen', '已更新全屏勿扰');
+  bindCheckbox('chkManualDnd', 'manualDnd', '已开启勿扰', '已关闭勿扰');
   $('numStuck').addEventListener('change', (e) => saveCfg({ stuckMinutes: Number(e.target.value) }, '已更新卡死预警分钟数'));
-  $('chkAutoStart').addEventListener('change', (e) => saveCfg({ autoStart: e.target.checked }, '已更新自启设置'));
-  $('chkAutoSwitch').addEventListener('change', (e) => saveCfg({ autoSwitch: e.target.checked }, '已更新自动换肤'));
-  $('chkMiniMode').addEventListener('change', (e) => saveCfg({ miniMode: e.target.checked }, '已切换迷你模式'));
-  $('chkStartToast').addEventListener('change', (e) => saveCfg({ showStartToast: e.target.checked }, '已更新开始冒泡'));
-  $('chkProgressToast').addEventListener('change', (e) => saveCfg({ showProgressToast: e.target.checked }, '已更新进展冒泡'));
-  $('chkFinishToast').addEventListener('change', (e) => saveCfg({ showFinishToast: e.target.checked }, '已更新结束提示'));
+  bindCheckbox('chkAutoStart', 'autoStart', '已更新自启设置');
+  bindCheckbox('chkAutoSwitch', 'autoSwitch', '已更新自动换肤');
+  bindCheckbox('chkMiniMode', 'miniMode', '已切换迷你模式');
+  bindCheckbox('chkStartToast', 'showStartToast', '已更新开始冒泡');
+  bindCheckbox('chkProgressToast', 'showProgressToast', '已更新进展冒泡');
+  bindCheckbox('chkFinishToast', 'showFinishToast', '已更新结束提示');
   $('numDwell').addEventListener('change', (e) => saveCfg({ minDwellSeconds: Number(e.target.value) }, '已更新最短驻留'));
   $('numFallback').addEventListener('change', (e) => saveCfg({ fallbackPollSeconds: Number(e.target.value) }, '已更新兜底间隔'));
 
   document.querySelectorAll('#countStyleGroup .seg-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const style = btn.dataset.style;
-      await saveCfg({ countStyle: style }, `已切换运行数样式：方案 ${style}`);
-      await loadState();
+      document.querySelectorAll('#countStyleGroup .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.style === style);
+      });
+      const ok = await saveCfg({ countStyle: style }, `已切换运行数样式：方案 ${style}`);
+      if (!ok) void loadState(true);
     });
   });
 
@@ -396,8 +508,11 @@
     btn.addEventListener('click', async () => {
       const mode = btn.dataset.theme;
       applyPanelTheme(mode);
-      await saveCfg({ panelTheme: mode }, `已切换面板主题：${btn.textContent}`);
-      await loadState();
+      document.querySelectorAll('#panelThemeGroup .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.theme === mode);
+      });
+      const ok = await saveCfg({ panelTheme: mode }, `已切换面板主题：${btn.textContent}`);
+      if (!ok) void loadState(true);
     });
   });
 
