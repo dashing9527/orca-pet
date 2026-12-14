@@ -22,6 +22,10 @@ const SUMMARY_POLL_INTERVAL_MS = 30000;
 const MAX_RECENT_ACTIONS = 3;
 const CRASH_WINDOW_MS = 10 * 60 * 1000;
 const MAX_CRASHES_IN_WINDOW = 3;
+const FAILED_ITEM_TTL_MS = 30 * 60 * 1000;
+const TOOL_ERROR_DEDUPE_MS = 30 * 1000;
+const DISMISSED_FAILURES_FILE = 'dismissed-failures.json';
+const MAX_DISMISSED_FAILURES = 50;
 const SAFE_SKIN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SAFE_ENV_NAME_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
@@ -151,6 +155,129 @@ function saveDailyStats(statsPath, stats) {
   } catch {
     // ignore
   }
+}
+
+function tryLoadDismissedFailures(filePath) {
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) {
+    return { ok: true, items: [] };
+  }
+  if (!fs.existsSync(filePath)) {
+    return { ok: true, items: [] };
+  }
+  let raw = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      raw = fs.readFileSync(filePath, 'utf8');
+      break;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { ok: true, items: [] };
+      }
+      if (attempt < 2) {
+        const until = Date.now() + 25;
+        while (Date.now() < until) {
+          // brief retry for transient lock
+        }
+        continue;
+      }
+      return { ok: false, items: [] };
+    }
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, items: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
+      return { ok: false, items: [] };
+    }
+    const seen = new Set();
+    const result = [];
+    for (const item of parsed.items) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id) continue;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push({
+        id,
+        workspaceName: typeof item.workspaceName === 'string' ? item.workspaceName : '',
+        worktreeId: typeof item.worktreeId === 'string' ? item.worktreeId : '',
+        errorSummary: typeof item.errorSummary === 'string' ? item.errorSummary : '',
+        at: Number(item.at) || 0,
+        dismissedAt: Number(item.dismissedAt) || 0,
+      });
+      if (result.length >= MAX_DISMISSED_FAILURES) break;
+    }
+    return { ok: true, items: result };
+  } catch {
+    return { ok: false, items: [] };
+  }
+}
+
+function loadDismissedFailures(filePath) {
+  return tryLoadDismissedFailures(filePath).items;
+}
+
+function saveDismissedFailures(filePath, items) {
+  if (!filePath || typeof filePath !== 'string' || !filePath.trim()) return false;
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const seen = new Set();
+    const normalized = [];
+    const now = Date.now();
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id) continue;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      normalized.push({
+        id,
+        workspaceName: typeof item.workspaceName === 'string' ? item.workspaceName : '',
+        worktreeId: typeof item.worktreeId === 'string' ? item.worktreeId : '',
+        errorSummary: typeof item.errorSummary === 'string' ? item.errorSummary : '',
+        at: Number(item.at) || 0,
+        dismissedAt: Number(item.dismissedAt) || now,
+      });
+    }
+    normalized.sort((a, b) => (b.dismissedAt || 0) - (a.dismissedAt || 0));
+    const capped = normalized.slice(0, MAX_DISMISSED_FAILURES);
+    const payload = {
+      version: 1,
+      updatedAt: now,
+      items: capped,
+    };
+    const content = JSON.stringify(payload, null, 2);
+    const tmpPath = `${filePath}.tmp.${process.pid}`;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fs.writeFileSync(tmpPath, content, 'utf8');
+        fs.renameSync(tmpPath, filePath);
+        return true;
+      } catch (err) {
+        if (attempt < 2 && err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+          const until = Date.now() + 25;
+          while (Date.now() < until) {
+            // brief retry for transient lock
+          }
+          continue;
+        }
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function parseCfg(cfgPath) {
@@ -675,6 +802,11 @@ export default async function activate(orca) {
   const agentMetaCache = new Map();
   /** @type {Map<string, { tool: string; at: number }>} */
   const lastProgressByKey = new Map();
+  /** @type {Map<string, { at: number }>} */
+  const reportedFailureByKey = new Map();
+  /** @type {Map<string, number>} */
+  const recentToolErrorByKey = new Map();
+  let lastKnownDismissedFailures = [];
 
   function getProjectRoot() {
     return resolvedPetRoot;
@@ -710,6 +842,10 @@ export default async function activate(orca) {
   function getDailyStatsPath() {
     return resolvedPetRoot ? path.join(resolvedPetRoot, 'daily-stats.json') : '';
   }
+  function getDismissedFailuresPath() {
+    if (stateFilePath) return path.join(path.dirname(stateFilePath), DISMISSED_FAILURES_FILE);
+    return resolvedPetRoot ? path.join(resolvedPetRoot, DISMISSED_FAILURES_FILE) : '';
+  }
 
   let dailyStats = { date: getTodayKey(), startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
 
@@ -722,18 +858,44 @@ export default async function activate(orca) {
     }
   }
 
-  function recordFailedItem(item, summary) {
+  function pruneExpiredFailedItems() {
+    const cutoff = Date.now() - FAILED_ITEM_TTL_MS;
+    const before = failedItems.length;
+    failedItems = failedItems.filter((f) => (Number(f.at) || 0) >= cutoff);
+    return failedItems.length !== before;
+  }
+
+  function isFailureDismissed(id) {
+    if (!id) return false;
+    const dismissed = loadDismissedFailures(getDismissedFailuresPath());
+    const target = String(id).trim().toLowerCase();
+    return dismissed.some((d) => d.id.toLowerCase() === target);
+  }
+
+  function recordFailedItem(item, summary, stableSuffix = '') {
+    const now = Date.now();
     const errText = stripMarkdown(summary || '执行出错，请查看', 64);
+    const runStamp = item.startedAt || now;
+    const suffix = stableSuffix ? `:${stableSuffix}` : '';
+    const stableId = `${item.id}:${runStamp}${suffix}`;
+    if (isFailureDismissed(stableId)) {
+      return { entry: null, dismissed: true, duplicate: false };
+    }
+    const existing = failedItems.find((f) => f.id === stableId);
+    if (existing) {
+      return { entry: existing, dismissed: false, duplicate: true };
+    }
     const entry = {
-      id: `${item.id}:${Date.now()}`,
+      id: stableId,
       workspaceName: item.workspaceName || 'Orca',
       agentType: item.agentType || 'agent',
       worktreeId: item.worktreeId || '',
       errorSummary: errText,
       hostLabel: item.hostLabel || '',
-      at: Date.now(),
+      at: now,
     };
     failedItems = [entry, ...failedItems.filter((f) => f.worktreeId !== entry.worktreeId)].slice(0, 3);
+    return { entry, dismissed: false, duplicate: false };
   }
 
   function ensureActiveProgressLoop() {
@@ -1187,8 +1349,7 @@ export default async function activate(orca) {
         (a, b) => (b.startedAt || b.updatedAt || 0) - (a.startedAt || a.updatedAt || 0),
       );
       // Prune failed items older than 30 min
-      const cutoff = Date.now() - 30 * 60 * 1000;
-      failedItems = failedItems.filter((f) => f.at >= cutoff);
+      pruneExpiredFailedItems();
 
       const payload = {
         version: 4,
@@ -1677,6 +1838,15 @@ export default async function activate(orca) {
         ? { pluginPath: pluginStatePath, petPath: petStatePath }
         : null;
 
+      pruneExpiredFailedItems();
+      const loadedDismissed = tryLoadDismissedFailures(getDismissedFailuresPath());
+      if (loadedDismissed.ok) {
+        lastKnownDismissedFailures = loadedDismissed.items;
+      }
+      const dismissedFailures = lastKnownDismissedFailures;
+      const dismissedIdSet = new Set(dismissedFailures.map((d) => d.id.toLowerCase()));
+      const pendingFailures = failedItems.filter((f) => !dismissedIdSet.has(String(f.id || '').toLowerCase()));
+
       return {
         cfg: {
           skinId: cfg.Skin || 'orca',
@@ -1708,6 +1878,10 @@ export default async function activate(orca) {
         skins,
         process: proc,
         dailyReport: dailyStats,
+        failures: {
+          pending: pendingFailures,
+          dismissed: dismissedFailures,
+        },
         statePathMismatch,
         crashCircuitOpen,
         latestCrash,
@@ -1879,6 +2053,64 @@ export default async function activate(orca) {
         writeStateAtomic();
         return { ok: true, aligned };
       }
+      if (action === 'dismissFailure') {
+        const dismissPath = getDismissedFailuresPath();
+        if (!dismissPath) return { ok: false, error: 'pet_root_unresolved' };
+        pruneExpiredFailedItems();
+        const loaded = tryLoadDismissedFailures(dismissPath);
+        if (!loaded.ok) {
+          orca.log(`[pet-state-bridge] dismissFailure aborted: failed to read existing ${dismissPath}`);
+          return { ok: false, error: 'read_failed' };
+        }
+        const existing = loaded.items;
+        const existingSet = new Set(existing.map((d) => d.id.toLowerCase()));
+        const now = Date.now();
+        const dismissAll = Boolean(input && input.all);
+        const targetId = input && typeof input.id === 'string' ? input.id.trim() : '';
+        const toAdd = [];
+
+        if (dismissAll) {
+          for (const f of failedItems) {
+            if (!f || !f.id || existingSet.has(f.id.toLowerCase())) continue;
+            toAdd.push({
+              id: f.id,
+              workspaceName: f.workspaceName || '',
+              worktreeId: f.worktreeId || '',
+              errorSummary: f.errorSummary || '',
+              at: f.at || 0,
+              dismissedAt: now,
+            });
+            existingSet.add(f.id.toLowerCase());
+          }
+        } else if (targetId && !existingSet.has(targetId.toLowerCase())) {
+          const matched = failedItems.find((f) => f && f.id && f.id.toLowerCase() === targetId.toLowerCase());
+          toAdd.push({
+            id: matched ? matched.id : targetId,
+            workspaceName: matched ? (matched.workspaceName || '') : '',
+            worktreeId: matched ? (matched.worktreeId || '') : '',
+            errorSummary: matched ? (matched.errorSummary || '') : '',
+            at: matched ? (matched.at || 0) : 0,
+            dismissedAt: now,
+          });
+          existingSet.add(targetId.toLowerCase());
+        }
+
+        const nextDismissed = [...toAdd, ...existing];
+        const saved = saveDismissedFailures(dismissPath, nextDismissed);
+        if (!saved) return { ok: false, error: 'write_failed' };
+        lastKnownDismissedFailures = nextDismissed;
+        const pendingCount = failedItems.filter((f) => !existingSet.has(String(f.id || '').toLowerCase())).length;
+        return { ok: true, dismissedCount: nextDismissed.length, pendingCount };
+      }
+      if (action === 'clearDismissedFailures') {
+        const dismissPath = getDismissedFailuresPath();
+        if (!dismissPath) return { ok: false, error: 'pet_root_unresolved' };
+        pruneExpiredFailedItems();
+        const saved = saveDismissedFailures(dismissPath, []);
+        if (!saved) return { ok: false, error: 'write_failed' };
+        lastKnownDismissedFailures = [];
+        return { ok: true, dismissedCount: 0, pendingCount: failedItems.length };
+      }
       return { ok: false, error: 'unknown_action' };
     });
   }
@@ -1954,6 +2186,7 @@ export default async function activate(orca) {
         const isNewStart = !prev;
         activeItems.set(key, item);
         if (isNewStart) {
+          reportedFailureByKey.delete(key);
           dailyStats.startedCount += 1;
           saveDailyStats(getDailyStatsPath(), dailyStats);
           recordEvent('started', item, resolvedTitle);
@@ -1970,18 +2203,28 @@ export default async function activate(orca) {
           const dur = Math.max(0, now - (prev.startedAt || now));
           dailyStats.totalDurationMs += dur;
           if (failed) {
+            reportedFailureByKey.set(key, { at: now });
             dailyStats.failedCount += 1;
-            recordFailedItem(prev, '任务执行失败，请查看');
+            const rec = recordFailedItem(prev, '任务执行失败，请查看');
+            saveDailyStats(getDailyStatsPath(), dailyStats);
+            if (!rec.dismissed && !rec.duplicate) {
+              recordEvent('error', prev, '执行出错，请查看');
+            }
           } else {
             dailyStats.completedCount += 1;
+            saveDailyStats(getDailyStatsPath(), dailyStats);
+            recordEvent('finished', prev, prev.title || '');
           }
-          saveDailyStats(getDailyStatsPath(), dailyStats);
-          recordEvent(failed ? 'error' : 'finished', prev, failed ? '执行出错，请查看' : prev.title || '');
         } else if (failed) {
-          dailyStats.failedCount += 1;
-          saveDailyStats(getDailyStatsPath(), dailyStats);
-          recordFailedItem(item, '任务执行失败，请查看');
-          recordEvent('error', item, '执行出错，请查看');
+          if (!reportedFailureByKey.has(key)) {
+            reportedFailureByKey.set(key, { at: now });
+            const rec = recordFailedItem(item, '任务执行失败，请查看');
+            if (!rec.dismissed && !rec.duplicate) {
+              dailyStats.failedCount += 1;
+              saveDailyStats(getDailyStatsPath(), dailyStats);
+              recordEvent('error', item, '执行出错，请查看');
+            }
+          }
         }
         void refreshWorkspaces().then(() => refreshBotItems(false)).then(() => scheduleFlush(120));
       }
@@ -2038,10 +2281,18 @@ export default async function activate(orca) {
             item.lastActivityAt = Date.now();
             const out = ev.output;
             if (out && typeof out === 'object' && (out.isError || out.error)) {
+              const nowMs = Date.now();
               const errSummary = stripMarkdown(`${ev.tool} 报错：${out.error || out.message || '执行失败'}`, 64);
-              recordFailedItem(item, errSummary);
-              recordEvent('error', item, errSummary);
-              scheduleFlush(100);
+              const toolErrKey = `${item.id}|${errSummary}`;
+              const prevErrAt = recentToolErrorByKey.get(toolErrKey) || 0;
+              if (nowMs - prevErrAt >= TOOL_ERROR_DEDUPE_MS) {
+                recentToolErrorByKey.set(toolErrKey, nowMs);
+                const rec = recordFailedItem(item, errSummary, `tool:${stripMarkdown(ev.tool, 24)}`);
+                if (!rec.dismissed && !rec.duplicate) {
+                  recordEvent('error', item, errSummary);
+                  scheduleFlush(100);
+                }
+              }
             }
           }
         } catch {
@@ -2131,7 +2382,8 @@ export default async function activate(orca) {
         }
         await refreshBotItems(true);
         ensureActiveProgressLoop();
-        if (JSON.stringify({ attentionState, activeCount: activeItems.size }) !== prevKey) {
+        const prunedFailed = pruneExpiredFailedItems();
+        if (prunedFailed || JSON.stringify({ attentionState, activeCount: activeItems.size }) !== prevKey) {
           writeStateAtomic();
         }
       } finally {
@@ -2207,4 +2459,6 @@ export {
   pickStaticFallbackPetRoot,
   parseCfg,
   writeCfg,
+  loadDismissedFailures,
+  saveDismissedFailures,
 };

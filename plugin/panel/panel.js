@@ -263,6 +263,8 @@
     }
     dailyReportText = `【Orca 今日战报 ${rep.date || ''}】\n` + reportLines.join('\n');
 
+    renderFailures(state.failures || {});
+
     const curStyle = String(cfg.countStyle || 'A').toUpperCase();
     document.querySelectorAll('#countStyleGroup .seg-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.style === curStyle);
@@ -334,6 +336,66 @@
         row.appendChild(inp);
         mapList.appendChild(row);
       }
+    }
+  }
+
+  function renderFailures(failures) {
+    const pending = Array.isArray(failures.pending) ? failures.pending : [];
+    const dismissed = Array.isArray(failures.dismissed) ? failures.dismissed : [];
+    const hint = $('failureStatusHint');
+    const pendingBox = $('pendingFailureList');
+    const dismissedBox = $('dismissedFailureList');
+    const btnAll = $('btnDismissAllFailures');
+    const btnClear = $('btnClearDismissedFailures');
+    if (!hint || !pendingBox || !dismissedBox) return;
+
+    clearChildren(pendingBox);
+    clearChildren(dismissedBox);
+    if (btnAll) btnAll.style.display = pending.length > 0 ? '' : 'none';
+    if (btnClear) btnClear.style.display = dismissed.length > 0 ? '' : 'none';
+
+    if (pending.length === 0 && dismissed.length === 0) {
+      hint.textContent = '当前无待看失败';
+      return;
+    }
+
+    if (pending.length > 0 && dismissed.length > 0) {
+      hint.textContent = `${pending.length} 条待看 · ${dismissed.length} 条已消除（重启不复活）`;
+    } else if (pending.length > 0) {
+      hint.textContent = `${pending.length} 条待看失败（点「已看」同步消除宠物红条）`;
+    } else {
+      hint.textContent = `无待看失败 · 已消除 ${dismissed.length} 条历史记录`;
+    }
+
+    for (const item of pending) {
+      const row = el('div', { class: 'fail-item' });
+      const main = el('div', { class: 'fail-main' });
+      main.appendChild(el('div', { class: 'fail-ws' }, `${item.workspaceName || 'Orca'} · 失败`));
+      main.appendChild(el('div', { class: 'fail-msg' }, item.errorSummary || '任务执行失败，请查看'));
+      row.appendChild(main);
+
+      const btn = el('button', { class: 'fail-btn' }, '已看');
+      btn.addEventListener('click', async () => {
+        try {
+          const res = await rpc('pet.control', { action: 'dismissFailure', id: item.id });
+          showNotice(res && res.ok ? '已消除该失败提醒' : `消除失败：${(res && res.error) || '请重试'}`);
+        } catch (err) {
+          showNotice(`消除失败：${err && err.message ? err.message : String(err)}`);
+        }
+        await loadState(false, false);
+      });
+      row.appendChild(btn);
+      pendingBox.appendChild(row);
+    }
+
+    const recentDismissed = dismissed.slice(0, 3);
+    for (const item of recentDismissed) {
+      const row = el('div', { class: 'fail-item dismissed' });
+      const main = el('div', { class: 'fail-main' });
+      main.appendChild(el('div', { class: 'fail-ws' }, `${item.workspaceName || 'Orca'} · 已消除`));
+      main.appendChild(el('div', { class: 'fail-msg' }, item.errorSummary || item.id || '已消除失败记录'));
+      row.appendChild(main);
+      dismissedBox.appendChild(row);
     }
   }
 
@@ -459,6 +521,30 @@
       showNotice('复制失败，请手动选中复制');
     }
   });
+
+  if ($('btnDismissAllFailures')) {
+    $('btnDismissAllFailures').addEventListener('click', async () => {
+      try {
+        const res = await rpc('pet.control', { action: 'dismissFailure', all: true });
+        showNotice(res && res.ok ? '已全部标记为已看' : `操作失败：${(res && res.error) || '请重试'}`);
+      } catch (err) {
+        showNotice(`操作失败：${err && err.message ? err.message : String(err)}`);
+      }
+      await loadState(false, false);
+    });
+  }
+
+  if ($('btnClearDismissedFailures')) {
+    $('btnClearDismissedFailures').addEventListener('click', async () => {
+      try {
+        const res = await rpc('pet.control', { action: 'clearDismissedFailures' });
+        showNotice(res && res.ok ? '已清空已消除记录' : `清空失败：${(res && res.error) || '请重试'}`);
+      } catch (err) {
+        showNotice(`清空失败：${err && err.message ? err.message : String(err)}`);
+      }
+      await loadState(false, false);
+    });
+  }
 
   function bindCheckbox(id, key, onMsg, offMsg) {
     const node = $(id);

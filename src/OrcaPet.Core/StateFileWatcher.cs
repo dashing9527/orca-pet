@@ -12,18 +12,23 @@ namespace OrcaPet.Core
     public class StateFileWatcher : IDisposable
     {
         private readonly string _filePath;
+        private readonly string _dismissedFailuresPath;
         private FileSystemWatcher _watcher;
         private Timer _debounceTimer;
+        private Timer _dismissedDebounceTimer;
         private bool _disposed;
 
         public event Action<PollSnapshot> StateUpdated;
+        public event Action DismissedFailuresChanged;
 
         public string FilePath => _filePath;
+        public string DismissedFailuresFilePath => _dismissedFailuresPath;
         public DateTime LastPluginWriteUtc { get; private set; } = DateTime.MinValue;
 
         public StateFileWatcher(string stateFilePath)
         {
             _filePath = ResolveStatePath(stateFilePath);
+            _dismissedFailuresPath = DismissedFailureStore.ResolvePath(_filePath);
         }
 
         public static string ResolveStatePath(string configured)
@@ -47,6 +52,7 @@ namespace OrcaPet.Core
                     Directory.CreateDirectory(dir);
 
                 _debounceTimer = new Timer(OnDebounceTick, null, Timeout.Infinite, Timeout.Infinite);
+                _dismissedDebounceTimer = new Timer(OnDismissedDebounceTick, null, Timeout.Infinite, Timeout.Infinite);
                 _watcher = new FileSystemWatcher(dir)
                 {
                     NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.CreationTime,
@@ -63,11 +69,13 @@ namespace OrcaPet.Core
         private void OnFsEvent(object sender, FileSystemEventArgs e)
         {
             if (IsTargetFile(e.FullPath)) ScheduleRead();
+            else if (IsDismissedFailuresFile(e.FullPath)) ScheduleDismissedRead();
         }
 
         private void OnFsRenamed(object sender, RenamedEventArgs e)
         {
             if (IsTargetFile(e.FullPath)) ScheduleRead();
+            else if (IsDismissedFailuresFile(e.FullPath)) ScheduleDismissedRead();
         }
 
         private bool IsTargetFile(string path)
@@ -80,10 +88,26 @@ namespace OrcaPet.Core
             catch { return false; }
         }
 
+        private bool IsDismissedFailuresFile(string path)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(_dismissedFailuresPath)) return false;
+            try
+            {
+                return string.Equals(Path.GetFullPath(path), Path.GetFullPath(_dismissedFailuresPath), StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         private void ScheduleRead()
         {
             if (_disposed || _debounceTimer == null) return;
             try { _debounceTimer.Change(120, Timeout.Infinite); } catch { }
+        }
+
+        private void ScheduleDismissedRead()
+        {
+            if (_disposed || _dismissedDebounceTimer == null) return;
+            try { _dismissedDebounceTimer.Change(120, Timeout.Infinite); } catch { }
         }
 
         private void OnDebounceTick(object state)
@@ -91,6 +115,12 @@ namespace OrcaPet.Core
             if (_disposed) return;
             PollSnapshot snap = TryReadSnapshot();
             if (snap != null) StateUpdated?.Invoke(snap);
+        }
+
+        private void OnDismissedDebounceTick(object state)
+        {
+            if (_disposed) return;
+            DismissedFailuresChanged?.Invoke();
         }
 
         public PollSnapshot TryReadSnapshot()
@@ -331,6 +361,7 @@ namespace OrcaPet.Core
                     _watcher.Dispose();
                 }
                 _debounceTimer?.Dispose();
+                _dismissedDebounceTimer?.Dispose();
             }
             catch { }
         }

@@ -31,12 +31,14 @@ namespace OrcaPet.Avalonia
         private FileSystemWatcher _cfgWatcher;
         private Timer _cfgDebounce;
         private DateTime _lastSelfSaveUtc = DateTime.MinValue;
+        private DateTime _lastSelfDismissUtc = DateTime.MinValue;
 
         private DispatcherTimer _hideBubbleTimer;
         private DispatcherTimer _dndResumeTimer;
         private DispatcherTimer _dwellTimer;
         private DispatcherTimer _fallbackTimer;
         private DispatcherTimer _memLogTimer;
+        private DispatcherTimer _dismissReloadRetryTimer;
 
         private bool _isPetHovered;
         private bool _isBubbleHovered;
@@ -79,7 +81,7 @@ namespace OrcaPet.Avalonia
             _skinManager = new SkinManager();
             _poller = new OrcaPoller();
             _stateWatcher = new StateFileWatcher(_settings.StateFilePath);
-            _controller = new PetController(_settings, _skinManager);
+            _controller = new PetController(_settings, _skinManager, _stateWatcher.DismissedFailuresFilePath);
             _petWindow = new PetWindow(_settings, _skinManager, IsSoftwareRender);
             _tray = new TrayIconHelper(_settings, _skinManager);
 
@@ -121,6 +123,13 @@ namespace OrcaPet.Avalonia
                     TriggerCliFallbackPoll();
             };
 
+            _dismissReloadRetryTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(440) };
+            _dismissReloadRetryTimer.Tick += (_, _) =>
+            {
+                _dismissReloadRetryTimer.Stop();
+                ReloadDismissedFailuresOnUi();
+            };
+
             // Wire controller events
             _controller.ToastRequested += n =>
             {
@@ -134,9 +143,23 @@ namespace OrcaPet.Avalonia
             _controller.AttentionVisualChanged += (hasNeedsYou, unread) => _petWindow.SetAttentionVisual(hasNeedsYou, unread);
             _controller.CelebrateRequested += () => _petWindow.TriggerCelebrate();
             _controller.ErrorShakeRequested += () => _petWindow.TriggerErrorShake();
+            _controller.PersistenceWarningRequested += msg =>
+            {
+                if (_petWindow != null && _petWindow.IsVisible && !string.IsNullOrWhiteSpace(msg))
+                {
+                    EnsureToast().ShowToast(_petWindow, new ToastNotification
+                    {
+                        EventType = "error",
+                        WorkspaceName = "Orca Pet",
+                        AgentLabel = "持久化",
+                        Detail = msg
+                    }, false);
+                }
+            };
 
             // Wire state watcher
             _stateWatcher.StateUpdated += snap => Dispatcher.UIThread.Post(() => ApplySnapshotOnUi(snap));
+            _stateWatcher.DismissedFailuresChanged += () => Dispatcher.UIThread.Post(ReloadDismissedFailuresOnUi);
             _stateWatcher.Start();
 
             // Wire pet events
@@ -234,11 +257,12 @@ namespace OrcaPet.Avalonia
                 _dndResumeTimer.Start();
 
             ApplyAutoSwitchSkin(snap, false);
-            _petWindow.ApplySnapshot(snap);
+            var visibleFailed = _controller.CurrentVisibleFailedItems;
+            _petWindow.ApplySnapshot(snap, visibleFailed.Count);
             _tray.UpdateStatus(snap.RunningCount, snap.Connected);
             if (IsBubbleVisible())
             {
-                _bubbleWindow.UpdateSnapshot(snap, _settings);
+                _bubbleWindow.UpdateSnapshot(snap, _settings, visibleFailed);
                 _bubbleWindow.PositionNearPet(_petWindow);
             }
         }
@@ -308,7 +332,7 @@ namespace OrcaPet.Avalonia
             SaveSettingsSelf();
             _petWindow.SyncMenuChecks();
             _tray.SyncChecks(_settings);
-            if (IsBubbleVisible()) _bubbleWindow.UpdateSnapshot(_controller.LatestSnapshot, _settings);
+            if (IsBubbleVisible()) _bubbleWindow.UpdateSnapshot(_controller.LatestSnapshot, _settings, _controller.CurrentVisibleFailedItems);
         }
 
         private void ToggleManualDnd(bool enabled)
@@ -382,7 +406,7 @@ namespace OrcaPet.Avalonia
             if (!_petWindow.IsVisible) return;
             HideToastIfCreated();
             var bw = EnsureBubble();
-            bw.UpdateSnapshot(_controller.LatestSnapshot, _settings);
+            bw.UpdateSnapshot(_controller.LatestSnapshot, _settings, _controller.CurrentVisibleFailedItems);
             if (!bw.IsVisible) bw.Show();
             bw.PositionNearPet(_petWindow);
         }
@@ -410,6 +434,7 @@ namespace OrcaPet.Avalonia
             };
             _bubbleWindow.FailedItemClicked += fail =>
             {
+                DismissFailedItemOnUi(fail, refreshBubble: false);
                 _isBubblePinnedByClick = false;
                 _bubbleWindow.Hide();
                 if (fail != null && !string.IsNullOrWhiteSpace(fail.WorktreeId))
@@ -417,9 +442,55 @@ namespace OrcaPet.Avalonia
                 else
                     PlatformInterop.FocusOrcaWindow();
             };
+            _bubbleWindow.FailedItemDismissed += fail => DismissFailedItemOnUi(fail, refreshBubble: true);
+            _bubbleWindow.DismissAllFailedClicked += DismissAllFailedOnUi;
             _bubbleWindow.CopyErrorClicked += CopyToClipboard;
             _bubbleWindow.RetryClicked += TriggerManualRefresh;
             return _bubbleWindow;
+        }
+
+        private void DismissFailedItemOnUi(FailedTaskItem fail, bool refreshBubble)
+        {
+            if (fail == null) return;
+            _lastSelfDismissUtc = DateTime.UtcNow;
+            if (!_controller.DismissFailedItem(fail)) return;
+            RefreshFailedVisualsOnUi(refreshBubble);
+        }
+
+        private void DismissAllFailedOnUi()
+        {
+            _lastSelfDismissUtc = DateTime.UtcNow;
+            if (!_controller.DismissAllFailedItems()) return;
+            RefreshFailedVisualsOnUi(refreshBubble: true);
+        }
+
+        private void ReloadDismissedFailuresOnUi()
+        {
+            double sinceSelfDismiss = (DateTime.UtcNow - _lastSelfDismissUtc).TotalMilliseconds;
+            if (sinceSelfDismiss < 400)
+            {
+                int retryMs = Math.Max(80, (int)Math.Ceiling(400 - sinceSelfDismiss) + 40);
+                _dismissReloadRetryTimer?.Stop();
+                if (_dismissReloadRetryTimer != null)
+                {
+                    _dismissReloadRetryTimer.Interval = TimeSpan.FromMilliseconds(retryMs);
+                    _dismissReloadRetryTimer.Start();
+                }
+                return;
+            }
+            if (_controller.ReloadDismissedFailures())
+                RefreshFailedVisualsOnUi(refreshBubble: true);
+        }
+
+        private void RefreshFailedVisualsOnUi(bool refreshBubble)
+        {
+            var visibleFailed = _controller.CurrentVisibleFailedItems;
+            _petWindow.SetFailedBadgeVisible(visibleFailed.Count > 0);
+            if (refreshBubble && IsBubbleVisible())
+            {
+                _bubbleWindow.UpdateSnapshot(_controller.LatestSnapshot, _settings, visibleFailed);
+                _bubbleWindow.PositionNearPet(_petWindow);
+            }
         }
 
         private ToastWindow EnsureToast()
@@ -541,7 +612,7 @@ namespace OrcaPet.Avalonia
 
             _petWindow.SyncMenuChecks();
             _tray.SyncChecks(_settings);
-            if (IsBubbleVisible()) _bubbleWindow.UpdateSnapshot(_controller.LatestSnapshot, _settings);
+            if (IsBubbleVisible()) _bubbleWindow.UpdateSnapshot(_controller.LatestSnapshot, _settings, _controller.CurrentVisibleFailedItems);
             _controller.FlushDndSummaryIfReady(IsBubbleVisible(), _petWindow.IsVisible);
 
             if (skinChanged)
@@ -634,6 +705,7 @@ namespace OrcaPet.Avalonia
             _fallbackTimer?.Stop();
             _dndResumeTimer?.Stop();
             _memLogTimer?.Stop();
+            _dismissReloadRetryTimer?.Stop();
             try { _cfgWatcher?.Dispose(); } catch { }
             try { _cfgDebounce?.Dispose(); } catch { }
             _stateWatcher?.Dispose();

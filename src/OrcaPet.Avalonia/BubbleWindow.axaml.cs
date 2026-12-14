@@ -17,6 +17,7 @@ namespace OrcaPet.Avalonia
         private readonly Ellipse _statusDot;
         private readonly TextBlock _headerTitle;
         private readonly TextBlock _headerHint;
+        private readonly Border _dismissAllBtn;
         private readonly StackPanel _itemsPanel;
         private readonly TextBlock _footerText;
 
@@ -24,6 +25,8 @@ namespace OrcaPet.Avalonia
         public event Action HoverLeft;
         public event Action<ActiveTaskItem> ItemClicked;
         public event Action<FailedTaskItem> FailedItemClicked;
+        public event Action<FailedTaskItem> FailedItemDismissed;
+        public event Action DismissAllFailedClicked;
         public event Action<string> CopyErrorClicked;
         public event Action RetryClicked;
 
@@ -92,6 +95,30 @@ namespace OrcaPet.Avalonia
             Grid.SetColumn(_headerHint, 2);
             headerGrid.Children.Add(_headerHint);
 
+            _dismissAllBtn = new Border
+            {
+                Background = UiPalette.CopyBtnBg,
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                Cursor = new Cursor(StandardCursorType.Hand),
+                VerticalAlignment = VerticalAlignment.Center,
+                IsVisible = false,
+                Child = new TextBlock
+                {
+                    Text = "全部已看",
+                    FontFamily = UiPalette.UiFont,
+                    FontSize = 10,
+                    Foreground = UiPalette.BrightText
+                }
+            };
+            _dismissAllBtn.PointerReleased += (_, e) =>
+            {
+                e.Handled = true;
+                DismissAllFailedClicked?.Invoke();
+            };
+            Grid.SetColumn(_dismissAllBtn, 2);
+            headerGrid.Children.Add(_dismissAllBtn);
+
             stack.Children.Add(headerGrid);
 
             stack.Children.Add(new Border
@@ -121,9 +148,11 @@ namespace OrcaPet.Avalonia
             PointerExited += (_, _) => HoverLeft?.Invoke();
         }
 
-        public void UpdateSnapshot(PollSnapshot snapshot, AppSettings settings)
+        public void UpdateSnapshot(PollSnapshot snapshot, AppSettings settings, IReadOnlyList<FailedTaskItem> visibleFailedItems = null)
         {
             _itemsPanel.Children.Clear();
+            _dismissAllBtn.IsVisible = false;
+            _headerHint.IsVisible = true;
             bool privacy = settings != null && settings.PrivacyMode;
             int stuckMin = settings != null ? settings.StuckMinutes : 10;
 
@@ -155,19 +184,28 @@ namespace OrcaPet.Avalonia
                 modeLabel += " · 远程离线(" + string.Join(",", snapshot.RemoteOffline) + ")";
 
             int count = snapshot.RunningCount;
-            int failCount = snapshot.FailedItems != null ? snapshot.FailedItems.Count : 0;
+            IReadOnlyList<FailedTaskItem> failedList = visibleFailedItems ?? (IReadOnlyList<FailedTaskItem>)snapshot.FailedItems;
+            int failCount = failedList != null ? failedList.Count : 0;
 
             if (failCount > 0)
             {
                 for (int f = 0; f < Math.Min(2, failCount); f++)
-                    _itemsPanel.Children.Add(CreateFailedRow(snapshot.FailedItems[f], privacy));
+                    _itemsPanel.Children.Add(CreateFailedRow(failedList[f], privacy));
             }
 
             if (count == 0)
             {
                 _statusDot.Fill = failCount > 0 ? UiPalette.Coral : UiPalette.MutedText;
                 _headerTitle.Text = failCount > 0 ? $"Orca 空闲 · {failCount} 条失败待看" : "Orca 空闲 · 打盹中";
-                _headerHint.Text = "双击聚焦";
+                if (failCount > 0)
+                {
+                    _headerHint.IsVisible = false;
+                    _dismissAllBtn.IsVisible = true;
+                }
+                else
+                {
+                    _headerHint.Text = "双击聚焦";
+                }
 
                 if (failCount == 0)
                 {
@@ -181,7 +219,15 @@ namespace OrcaPet.Avalonia
 
             _statusDot.Fill = UiPalette.Teal;
             _headerTitle.Text = $"Orca 运行中 · {count} 个任务";
-            _headerHint.Text = "点任意项跳转";
+            if (failCount > 0)
+            {
+                _headerHint.IsVisible = false;
+                _dismissAllBtn.IsVisible = true;
+            }
+            else
+            {
+                _headerHint.Text = "点任意项跳转";
+            }
 
             List<ActiveTaskItem> items = snapshot.ActiveItems;
             int showCount = Math.Min(MaxVisibleItems, items.Count);
@@ -208,7 +254,7 @@ namespace OrcaPet.Avalonia
             };
 
             var stack = new StackPanel { Orientation = Orientation.Vertical };
-            var topGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+            var topGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto,Auto") };
 
             var bang = new Border
             {
@@ -274,6 +320,29 @@ namespace OrcaPet.Avalonia
                 Grid.SetColumn(copyBtn, 2);
                 topGrid.Children.Add(copyBtn);
             }
+
+            var dismissBtn = new Border
+            {
+                Background = UiPalette.CopyBtnBg,
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(5, 1, 5, 1),
+                Margin = new Thickness(5, 0, 0, 0),
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Child = new TextBlock
+                {
+                    Text = "已看",
+                    FontFamily = UiPalette.UiFont,
+                    FontSize = 9.5,
+                    Foreground = UiPalette.BrightText
+                }
+            };
+            dismissBtn.PointerReleased += (_, e) =>
+            {
+                e.Handled = true;
+                FailedItemDismissed?.Invoke(fail);
+            };
+            Grid.SetColumn(dismissBtn, 3);
+            topGrid.Children.Add(dismissBtn);
 
             stack.Children.Add(topGrid);
             stack.Children.Add(new TextBlock

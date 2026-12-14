@@ -22,6 +22,7 @@ namespace OrcaPet.Core
     {
         private readonly AppSettings _settings;
         private readonly SkinManager _skinManager;
+        private readonly string _dismissedFailuresPath;
 
         private bool _hasInitialBaseline;
         private int _prevRunningCount;
@@ -32,6 +33,9 @@ namespace OrcaPet.Core
         private readonly HashSet<string> _dismissedNeedsYou = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly List<NeedsYouItem> _currentActiveNeedsYou = new List<NeedsYouItem>();
         private readonly HashSet<string> _alertedStuckIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _dismissedFailedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<DismissedFailureRecord> _dismissedFailureRecords = new List<DismissedFailureRecord>();
+        private readonly Dictionary<string, DateTime> _recentErrorAlerts = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         private int _missedDndStarted;
         private int _missedDndFinished;
@@ -39,6 +43,7 @@ namespace OrcaPet.Core
 
         public PollSnapshot LatestSnapshot { get; private set; }
         public IReadOnlyList<NeedsYouItem> CurrentActiveNeedsYou => _currentActiveNeedsYou;
+        public IReadOnlyList<FailedTaskItem> CurrentVisibleFailedItems => GetVisibleFailedItems(LatestSnapshot);
         public bool HasMissedDndEvents => (_missedDndStarted + _missedDndFinished + _missedDndErrors) > 0;
 
         public event Action<ToastNotification> ToastRequested;
@@ -47,11 +52,18 @@ namespace OrcaPet.Core
         public event Action<bool, int> AttentionVisualChanged;
         public event Action CelebrateRequested;
         public event Action ErrorShakeRequested;
+        public event Action<string> PersistenceWarningRequested;
 
         public PetController(AppSettings settings, SkinManager skinManager)
+            : this(settings, skinManager, null)
+        {
+        }
+
+        public PetController(AppSettings settings, SkinManager skinManager, string dismissedFailuresPath)
         {
             _settings = settings;
             _skinManager = skinManager;
+            _dismissedFailuresPath = dismissedFailuresPath;
 
             if (!string.IsNullOrWhiteSpace(settings.DismissedNeedsYou))
             {
@@ -62,6 +74,135 @@ namespace OrcaPet.Core
                     if (!string.IsNullOrEmpty(id)) _dismissedNeedsYou.Add(id);
                 }
             }
+
+            if (!string.IsNullOrWhiteSpace(_dismissedFailuresPath))
+            {
+                ReloadDismissedFailures();
+            }
+        }
+
+        public IReadOnlyList<FailedTaskItem> GetVisibleFailedItems(PollSnapshot snap)
+        {
+            var visible = new List<FailedTaskItem>();
+            if (snap?.FailedItems == null) return visible;
+            for (int i = 0; i < snap.FailedItems.Count; i++)
+            {
+                FailedTaskItem item = snap.FailedItems[i];
+                if (item == null) continue;
+                string key = ResolveFailureKey(item);
+                if (!string.IsNullOrEmpty(key) && _dismissedFailedIds.Contains(key)) continue;
+                visible.Add(item);
+            }
+            return visible;
+        }
+
+        public bool IsFailedItemDismissed(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            return _dismissedFailedIds.Contains(id.Trim());
+        }
+
+        public bool DismissFailedItem(FailedTaskItem item)
+        {
+            if (item == null) return false;
+            string key = ResolveFailureKey(item);
+            if (string.IsNullOrEmpty(key)) return false;
+            bool added = _dismissedFailedIds.Add(key);
+            if (!added) return false;
+
+            var record = new DismissedFailureRecord
+            {
+                Id = key,
+                WorkspaceName = item.WorkspaceName ?? "",
+                WorktreeId = item.WorktreeId ?? "",
+                ErrorSummary = item.ErrorSummary ?? "",
+                At = item.At,
+                DismissedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            };
+            _dismissedFailureRecords.Insert(0, record);
+            PersistDismissedFailures(new List<DismissedFailureRecord> { record });
+            return true;
+        }
+
+        public bool DismissAllFailedItems()
+        {
+            IReadOnlyList<FailedTaskItem> visible = CurrentVisibleFailedItems;
+            if (visible.Count == 0) return false;
+
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var additions = new List<DismissedFailureRecord>();
+            for (int i = 0; i < visible.Count; i++)
+            {
+                FailedTaskItem item = visible[i];
+                string key = ResolveFailureKey(item);
+                if (string.IsNullOrEmpty(key)) continue;
+                if (_dismissedFailedIds.Add(key))
+                {
+                    var record = new DismissedFailureRecord
+                    {
+                        Id = key,
+                        WorkspaceName = item.WorkspaceName ?? "",
+                        WorktreeId = item.WorktreeId ?? "",
+                        ErrorSummary = item.ErrorSummary ?? "",
+                        At = item.At,
+                        DismissedAt = nowMs
+                    };
+                    _dismissedFailureRecords.Insert(0, record);
+                    additions.Add(record);
+                }
+            }
+            if (additions.Count > 0)
+            {
+                PersistDismissedFailures(additions);
+                return true;
+            }
+            return false;
+        }
+
+        public bool ReloadDismissedFailures()
+        {
+            if (string.IsNullOrWhiteSpace(_dismissedFailuresPath)) return false;
+            List<DismissedFailureRecord> loaded = DismissedFailureStore.Load(_dismissedFailuresPath);
+            if (loaded == null) return false;
+
+            return ApplyLoadedDismissedRecords(loaded);
+        }
+
+        private bool ApplyLoadedDismissedRecords(List<DismissedFailureRecord> loaded)
+        {
+            var nextIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < loaded.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(loaded[i].Id))
+                    nextIds.Add(loaded[i].Id.Trim());
+            }
+
+            bool changed = nextIds.Count != _dismissedFailedIds.Count || !nextIds.SetEquals(_dismissedFailedIds);
+            _dismissedFailedIds.Clear();
+            foreach (string id in nextIds) _dismissedFailedIds.Add(id);
+            _dismissedFailureRecords.Clear();
+            _dismissedFailureRecords.AddRange(loaded);
+            return changed;
+        }
+
+        private bool PersistDismissedFailures(IReadOnlyList<DismissedFailureRecord> additions)
+        {
+            if (string.IsNullOrWhiteSpace(_dismissedFailuresPath)) return true;
+            if (DismissedFailureStore.MergeAndSave(_dismissedFailuresPath, additions, out List<DismissedFailureRecord> merged))
+            {
+                if (merged != null) ApplyLoadedDismissedRecords(merged);
+                return true;
+            }
+            PersistenceWarningRequested?.Invoke("已看状态未能持久化，请检查磁盘或文件权限");
+            return false;
+        }
+
+        private static string ResolveFailureKey(FailedTaskItem item)
+        {
+            if (item == null) return "";
+            if (!string.IsNullOrWhiteSpace(item.Id)) return item.Id.Trim();
+            string ws = item.WorktreeId ?? item.WorkspaceName ?? "";
+            return $"{ws}:{item.At}:{item.ErrorSummary ?? ""}";
         }
 
         public bool IsInDnd()
@@ -120,12 +261,24 @@ namespace OrcaPet.Core
                 {
                     _lastHandledEventId = snap.LastEvent.Id;
                     string evType = (snap.LastEvent.Type ?? "").ToLowerInvariant();
-                    if (evType == "error") ErrorShakeRequested?.Invoke();
-
-                    string targetWt = snap.Attention?.FirstPermissionWorktreeId;
-                    TryEmitToast(snap.LastEvent.Type, snap.LastEvent.WorkspaceName, snap.LastEvent.ShortAgentLabel,
-                        snap.LastEvent.ToolName, snap.LastEvent.Title, targetWt, isBubbleVisible, isPetVisible);
-                    toastShown = true;
+                    if (evType == "error")
+                    {
+                        if (!ShouldSuppressErrorAlert(snap, snap.LastEvent))
+                        {
+                            ErrorShakeRequested?.Invoke();
+                            string targetWt = snap.Attention?.FirstPermissionWorktreeId;
+                            TryEmitToast(snap.LastEvent.Type, snap.LastEvent.WorkspaceName, snap.LastEvent.ShortAgentLabel,
+                                snap.LastEvent.ToolName, snap.LastEvent.Title, targetWt, isBubbleVisible, isPetVisible);
+                            toastShown = true;
+                        }
+                    }
+                    else
+                    {
+                        string targetWt = snap.Attention?.FirstPermissionWorktreeId;
+                        TryEmitToast(snap.LastEvent.Type, snap.LastEvent.WorkspaceName, snap.LastEvent.ShortAgentLabel,
+                            snap.LastEvent.ToolName, snap.LastEvent.Title, targetWt, isBubbleVisible, isPetVisible);
+                        toastShown = true;
+                    }
                 }
 
                 if (!toastShown && !isBubbleVisible)
@@ -294,6 +447,52 @@ namespace OrcaPet.Core
                 Detail = detail,
                 WorktreeId = worktreeId
             });
+        }
+
+        private bool ShouldSuppressErrorAlert(PollSnapshot snap, StateEventInfo ev)
+        {
+            if (ev == null) return true;
+
+            // If snapshot carries failedItems and all matching items for this workspace are already dismissed, suppress repeat alert.
+            if (snap?.FailedItems != null && snap.FailedItems.Count > 0)
+            {
+                bool matchedAny = false;
+                bool hasVisibleMatch = false;
+                for (int i = 0; i < snap.FailedItems.Count; i++)
+                {
+                    FailedTaskItem f = snap.FailedItems[i];
+                    if (f == null) continue;
+                    bool sameWs = string.Equals(f.WorkspaceName ?? "", ev.WorkspaceName ?? "", StringComparison.OrdinalIgnoreCase);
+                    bool closeTime = ev.At <= 0 || f.At <= 0 || Math.Abs(f.At - ev.At) <= 15000;
+                    if (sameWs && closeTime)
+                    {
+                        matchedAny = true;
+                        if (!_dismissedFailedIds.Contains(ResolveFailureKey(f)))
+                        {
+                            hasVisibleMatch = true;
+                            break;
+                        }
+                    }
+                }
+                if (matchedAny && !hasVisibleMatch) return true;
+            }
+
+            string errKey = $"{(ev.WorkspaceName ?? "").Trim()}|{(ev.Title ?? "").Trim()}";
+            DateTime nowUtc = DateTime.UtcNow;
+            if (_recentErrorAlerts.TryGetValue(errKey, out DateTime prevUtc) && (nowUtc - prevUtc).TotalSeconds < 30)
+                return true;
+
+            _recentErrorAlerts[errKey] = nowUtc;
+            if (_recentErrorAlerts.Count > 32)
+            {
+                var expired = new List<string>();
+                foreach (var kv in _recentErrorAlerts)
+                {
+                    if ((nowUtc - kv.Value).TotalSeconds >= 60) expired.Add(kv.Key);
+                }
+                for (int i = 0; i < expired.Count; i++) _recentErrorAlerts.Remove(expired[i]);
+            }
+            return false;
         }
     }
 }

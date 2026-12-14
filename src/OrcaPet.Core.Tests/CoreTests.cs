@@ -278,5 +278,202 @@ namespace OrcaPet.Core.Tests
             Assert.Contains(@"<orca-pet>\src\Program.cs:42", redacted);
             Assert.DoesNotContain("alice", redacted);
         }
+
+        [Fact]
+        public void PetController_DismissFailedItem_PersistsAcrossRestartAndReloadsExternalClear()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "orca-pet-dismiss-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string dismissedPath = Path.Combine(tmpDir, DismissedFailureStore.FileName);
+            try
+            {
+                var settings = new AppSettings { ManualDnd = false, AutoDndFullscreen = false };
+                var skins = new SkinManager(Path.Combine(tmpDir, "noskins"));
+                var ctrl1 = new PetController(settings, skins, dismissedPath);
+
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var failed = new FailedTaskItem
+                {
+                    Id = "sess-1:1000",
+                    WorkspaceName = "demo-ws",
+                    WorktreeId = "wt-1",
+                    ErrorSummary = "任务执行失败，请查看",
+                    At = nowMs
+                };
+                var snap = new PollSnapshot
+                {
+                    Connected = true,
+                    FromPlugin = true,
+                    FailedItems = new List<FailedTaskItem> { failed }
+                };
+
+                ctrl1.ProcessSnapshot(snap, false, true);
+                Assert.Single(ctrl1.CurrentVisibleFailedItems);
+
+                Assert.True(ctrl1.DismissFailedItem(failed));
+                Assert.Empty(ctrl1.CurrentVisibleFailedItems);
+                Assert.True(File.Exists(dismissedPath));
+
+                // Simulate pet restart with a fresh controller reading the same persistence file
+                var ctrl2 = new PetController(settings, skins, dismissedPath);
+                int shakeCount = 0;
+                var toasts = new List<ToastNotification>();
+                ctrl2.ErrorShakeRequested += () => shakeCount++;
+                ctrl2.ToastRequested += n => toasts.Add(n);
+
+                ctrl2.ProcessSnapshot(new PollSnapshot { Connected = true, FromPlugin = true }, false, true);
+                ctrl2.ProcessSnapshot(new PollSnapshot
+                {
+                    Connected = true,
+                    FromPlugin = true,
+                    FailedItems = new List<FailedTaskItem> { failed },
+                    LastEvent = new StateEventInfo
+                    {
+                        Id = "evt_err_1",
+                        Type = "error",
+                        WorkspaceName = "demo-ws",
+                        Title = "执行出错，请查看",
+                        At = nowMs
+                    }
+                }, false, true);
+
+                Assert.Empty(ctrl2.CurrentVisibleFailedItems);
+                Assert.Equal(0, shakeCount);
+                Assert.Empty(toasts);
+
+                // Simulate panel clearing dismissed failures externally
+                DismissedFailureStore.Save(dismissedPath, new List<DismissedFailureRecord>());
+                Assert.True(ctrl2.ReloadDismissedFailures());
+                Assert.Single(ctrl2.CurrentVisibleFailedItems);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void PetController_SuppressesDuplicateErrorAlertWithinWindow()
+        {
+            var settings = new AppSettings { ManualDnd = false, AutoDndFullscreen = false };
+            var skins = new SkinManager(Path.Combine(Path.GetTempPath(), "orca-pet-noskins-" + Guid.NewGuid().ToString("N")));
+            var ctrl = new PetController(settings, skins);
+
+            int shakeCount = 0;
+            var toasts = new List<ToastNotification>();
+            ctrl.ErrorShakeRequested += () => shakeCount++;
+            ctrl.ToastRequested += n => toasts.Add(n);
+
+            ctrl.ProcessSnapshot(new PollSnapshot { Connected = true, FromPlugin = true }, false, true);
+
+            ctrl.ProcessSnapshot(new PollSnapshot
+            {
+                Connected = true,
+                FromPlugin = true,
+                LastEvent = new StateEventInfo
+                {
+                    Id = "evt_err_a",
+                    Type = "error",
+                    WorkspaceName = "ws-a",
+                    Title = "执行出错，请查看",
+                    At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                }
+            }, false, true);
+
+            ctrl.ProcessSnapshot(new PollSnapshot
+            {
+                Connected = true,
+                FromPlugin = true,
+                LastEvent = new StateEventInfo
+                {
+                    Id = "evt_err_b",
+                    Type = "error",
+                    WorkspaceName = "ws-a",
+                    Title = "执行出错，请查看",
+                    At = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                }
+            }, false, true);
+
+            Assert.Equal(1, shakeCount);
+            Assert.Single(toasts);
+        }
+
+        [Fact]
+        public void DismissedFailureStore_CorruptReadReturnsNull_PreservesMemoryAndWarnsOnPersist()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "orca-pet-corrupt-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string dismissedPath = Path.Combine(tmpDir, DismissedFailureStore.FileName);
+            try
+            {
+                var settings = new AppSettings { ManualDnd = false, AutoDndFullscreen = false };
+                var skins = new SkinManager(Path.Combine(tmpDir, "noskins"));
+                var ctrl = new PetController(settings, skins, dismissedPath);
+
+                var warnings = new List<string>();
+                ctrl.PersistenceWarningRequested += msg => warnings.Add(msg);
+
+                var f1 = new FailedTaskItem { Id = "sess-a:100", WorkspaceName = "ws-a", WorktreeId = "wt-a", ErrorSummary = "err-a", At = 100 };
+                var f2 = new FailedTaskItem { Id = "sess-b:200", WorkspaceName = "ws-b", WorktreeId = "wt-b", ErrorSummary = "err-b", At = 200 };
+                Assert.True(ctrl.DismissFailedItem(f1));
+                Assert.Empty(warnings);
+
+                // Corrupt the file on disk
+                string corruptRaw = "{ invalid-json";
+                File.WriteAllText(dismissedPath, corruptRaw, Encoding.UTF8);
+
+                Assert.Null(DismissedFailureStore.Load(dismissedPath));
+                Assert.False(ctrl.ReloadDismissedFailures());
+                Assert.True(ctrl.IsFailedItemDismissed("sess-a:100"));
+
+                // Dismissing another item must not overwrite the unreadable file and must surface a warning
+                Assert.True(ctrl.DismissFailedItem(f2));
+                Assert.Single(warnings);
+                Assert.Equal(corruptRaw, File.ReadAllText(dismissedPath, Encoding.UTF8));
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void PetController_DismissFailedItem_MergesExternalDiskAdditionsWithoutDropping()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "orca-pet-merge-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string dismissedPath = Path.Combine(tmpDir, DismissedFailureStore.FileName);
+            try
+            {
+                var settings = new AppSettings { ManualDnd = false, AutoDndFullscreen = false };
+                var skins = new SkinManager(Path.Combine(tmpDir, "noskins"));
+                var ctrl = new PetController(settings, skins, dismissedPath);
+
+                var fA = new FailedTaskItem { Id = "sess-a:100", WorkspaceName = "ws-a", WorktreeId = "wt-a", ErrorSummary = "err-a", At = 100 };
+                Assert.True(ctrl.DismissFailedItem(fA));
+
+                // Simulate external plugin process writing B alongside A before pet reloads
+                Assert.True(DismissedFailureStore.Save(dismissedPath, new List<DismissedFailureRecord>
+                {
+                    new DismissedFailureRecord { Id = "sess-b:200", WorkspaceName = "ws-b", WorktreeId = "wt-b", ErrorSummary = "err-b", At = 200, DismissedAt = 2000 },
+                    new DismissedFailureRecord { Id = "sess-a:100", WorkspaceName = "ws-a", WorktreeId = "wt-a", ErrorSummary = "err-a", At = 100, DismissedAt = 1000 }
+                }));
+
+                // Pet dismisses C without having reloaded B first -> must merge and keep A, B, C
+                var fC = new FailedTaskItem { Id = "sess-c:300", WorkspaceName = "ws-c", WorktreeId = "wt-c", ErrorSummary = "err-c", At = 300 };
+                Assert.True(ctrl.DismissFailedItem(fC));
+
+                List<DismissedFailureRecord> onDisk = DismissedFailureStore.Load(dismissedPath);
+                Assert.NotNull(onDisk);
+                Assert.Equal(3, onDisk.Count);
+                Assert.True(ctrl.IsFailedItemDismissed("sess-a:100"));
+                Assert.True(ctrl.IsFailedItemDismissed("sess-b:200"));
+                Assert.True(ctrl.IsFailedItemDismissed("sess-c:300"));
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
     }
 }

@@ -27,6 +27,8 @@ import activate, {
   pickStaticFallbackPetRoot,
   parseCfg,
   writeCfg,
+  loadDismissedFailures,
+  saveDismissedFailures,
 } from '../src/worker.mjs';
 
 function makeTempDir(prefix = 'orca-pet-test-') {
@@ -258,6 +260,128 @@ test('4. invalid configured petRoot reports petRootResolved=false when no fallba
         assert.equal(state.paths.isAligned, false);
         assert.equal(state.statePathMismatch, null);
       }
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('5. failure reminders deduplicate repeated status events, persist dismissal, and support clearing dismissed state', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-fail'), { avalonia: true });
+    writeCfg(path.join(petRoot, 'bin', 'orca-pet.cfg'), { AutoStart: '0' });
+    const { orca, handlers, events } = createMockOrca({ petRoot });
+    const handle = await activate(orca);
+    try {
+      const onStatus = events.get('agent.status.changed');
+      assert.ok(typeof onStatus === 'function');
+
+      const startedAt1 = Date.now() - 5000;
+      await onStatus({
+        workspaceId: 'wt-demo',
+        terminalId: 'term-1',
+        state: 'working',
+        receivedAt: startedAt1,
+        mainAgent: { stateStartedAt: startedAt1 },
+      });
+      await onStatus({
+        workspaceId: 'wt-demo',
+        terminalId: 'term-1',
+        state: 'done',
+        receivedAt: startedAt1 + 1000,
+        mainAgent: { outcome: 'failure', stateStartedAt: startedAt1 },
+      });
+      // Repeated failure event for the same ended session should not duplicate
+      await onStatus({
+        workspaceId: 'wt-demo',
+        terminalId: 'term-1',
+        state: 'done',
+        receivedAt: startedAt1 + 2000,
+        mainAgent: { outcome: 'failure', stateStartedAt: startedAt1 },
+      });
+
+      const state1 = await handlers.get('pet.getState')({});
+      assert.equal(state1.dailyReport.failedCount, 1);
+      assert.equal(state1.failures.pending.length, 1);
+      assert.equal(state1.failures.dismissed.length, 0);
+
+      const failId = state1.failures.pending[0].id;
+      const dismissRes = await handlers.get('pet.control')({ action: 'dismissFailure', id: failId });
+      assert.equal(dismissRes.ok, true);
+      assert.equal(dismissRes.pendingCount, 0);
+      assert.equal(dismissRes.dismissedCount, 1);
+
+      // Persistence file written alongside state.json
+      const dismissedPath = path.join(petRoot, 'dismissed-failures.json');
+      assert.equal(loadDismissedFailures(dismissedPath).length, 1);
+
+      const state2 = await handlers.get('pet.getState')({});
+      assert.equal(state2.failures.pending.length, 0);
+      assert.equal(state2.failures.dismissed.length, 1);
+
+      // Repeated failure event after dismissal must not resurrect
+      await onStatus({
+        workspaceId: 'wt-demo',
+        terminalId: 'term-1',
+        state: 'done',
+        receivedAt: startedAt1 + 3000,
+        mainAgent: { outcome: 'failure', stateStartedAt: startedAt1 },
+      });
+      const state3 = await handlers.get('pet.getState')({});
+      assert.equal(state3.failures.pending.length, 0);
+
+      // Clearing dismissed state makes unexpired failure visible again and clears file
+      const clearRes = await handlers.get('pet.control')({ action: 'clearDismissedFailures' });
+      assert.equal(clearRes.ok, true);
+      assert.equal(clearRes.dismissedCount, 0);
+      assert.equal(loadDismissedFailures(dismissedPath).length, 0);
+
+      const state4 = await handlers.get('pet.getState')({});
+      assert.equal(state4.failures.pending.length, 1);
+      assert.equal(state4.failures.dismissed.length, 0);
+
+      // Direct save/load helper sanity check
+      assert.equal(saveDismissedFailures(dismissedPath, [{ id: 'x:1', workspaceName: 'w', errorSummary: 'e', at: 1, dismissedAt: 2 }]), true);
+      assert.equal(loadDismissedFailures(dismissedPath)[0].id, 'x:1');
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('6. corrupt dismissed-failures.json preserves last known state and blocks overwrite on dismissFailure', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-corrupt'), { avalonia: true });
+    writeCfg(path.join(petRoot, 'bin', 'orca-pet.cfg'), { AutoStart: '0' });
+    const dismissedPath = path.join(petRoot, 'dismissed-failures.json');
+    saveDismissedFailures(dismissedPath, [{ id: 'old:1', workspaceName: 'ws', errorSummary: 'err', at: 1, dismissedAt: 2 }]);
+
+    const { orca, handlers } = createMockOrca({ petRoot });
+    const handle = await activate(orca);
+    try {
+      const state1 = await handlers.get('pet.getState')({});
+      assert.equal(state1.failures.dismissed.length, 1);
+
+      // Corrupt the file on disk
+      const corruptRaw = '{ broken-json';
+      fs.writeFileSync(dismissedPath, corruptRaw, 'utf8');
+
+      // getState should keep last known dismissed list instead of flashing empty
+      const state2 = await handlers.get('pet.getState')({});
+      assert.equal(state2.failures.dismissed.length, 1);
+      assert.equal(state2.failures.dismissed[0].id, 'old:1');
+
+      // dismissFailure must refuse to overwrite unreadable file
+      const res = await handlers.get('pet.control')({ action: 'dismissFailure', id: 'new:2' });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, 'read_failed');
+      assert.equal(fs.readFileSync(dismissedPath, 'utf8'), corruptRaw);
     } finally {
       handle.dispose();
     }

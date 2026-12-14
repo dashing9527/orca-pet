@@ -272,15 +272,22 @@ namespace OrcaPet.Avalonia
             };
         }
 
-        public void ApplySnapshot(PollSnapshot snapshot)
+        public void ApplySnapshot(PollSnapshot snapshot, int visibleFailedCount = -1)
         {
             if (snapshot == null) return;
             _lastSnapshot = snapshot;
             int count = snapshot.RunningCount;
             _visual.SetState(count > 0, snapshot.Connected);
-            bool hasFailed = snapshot.FailedItems != null && snapshot.FailedItems.Count > 0;
+            bool hasFailed = visibleFailedCount >= 0
+                ? visibleFailedCount > 0
+                : (snapshot.FailedItems != null && snapshot.FailedItems.Count > 0);
             _failBadge.IsVisible = hasFailed;
             RenderRunningCount(snapshot);
+        }
+
+        public void SetFailedBadgeVisible(bool visible)
+        {
+            _failBadge.IsVisible = visible;
         }
 
         public void RefreshCountStyle()
