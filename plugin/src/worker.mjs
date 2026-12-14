@@ -551,21 +551,113 @@ function resolveContainedPng(folder, relName) {
   return fullAbs;
 }
 
-function queryBotItemsCli() {
+const BOT_LIST_CACHE_MS = 5 * 60 * 1000;
+const ATTENTION_ACTIVE_POLL_MS = 20000;
+const ATTENTION_IDLE_POLL_MS = 25000;
+
+function queryBotListCli(execFileFn = execFile, orcaBin = resolveOrcaBin()) {
   return new Promise((resolve) => {
-    execFile(resolveOrcaBin(), ['bot', 'item', 'list', '--json'], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
-      if (err || !stdout) return resolve(null);
-      try {
-        const parsed = JSON.parse(stdout);
-        if (parsed && parsed.ok && parsed.result && Array.isArray(parsed.result.items)) {
-          return resolve(parsed.result.items);
+    execFileFn(
+      orcaBin,
+      ['bot', 'list', '--json'],
+      { windowsHide: true, timeout: 5000, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        try {
+          const parsed = JSON.parse(stdout);
+          if (parsed && parsed.ok && parsed.result && Array.isArray(parsed.result.bots)) {
+            const bots = parsed.result.bots.filter((b) => b && typeof b.name === 'string' && b.name.trim() && !b.paused);
+            const localBots = bots.filter((b) => !b.server);
+            const chosen = localBots.length > 0 ? localBots : bots;
+            return resolve(chosen.map((b) => b.name.trim()));
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
-      return resolve(null);
-    });
+        return resolve(null);
+      },
+    );
   });
+}
+
+function querySingleBotNeedsYouCli(botName, execFileFn = execFile, orcaBin = resolveOrcaBin()) {
+  return new Promise((resolve) => {
+    const args = botName
+      ? ['bot', 'item', 'list', '--bot', botName, '--status', 'needs_you', '--limit', '20', '--json']
+      : ['bot', 'item', 'list', '--status', 'needs_you', '--limit', '20', '--json'];
+    execFileFn(
+      orcaBin,
+      args,
+      { windowsHide: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        try {
+          const parsed = JSON.parse(stdout);
+          if (parsed && parsed.ok && parsed.result && Array.isArray(parsed.result.items)) {
+            return resolve(parsed.result.items);
+          }
+        } catch {
+          // ignore
+        }
+        return resolve(null);
+      },
+    );
+  });
+}
+
+async function queryBotItemsCli(botNames, execFileFn = execFile, orcaBin = resolveOrcaBin()) {
+  // An empty bot list is a successful "no bots" observation: do not fall back to the
+  // global command, which is guaranteed to fail outside a bot's chat.
+  if (Array.isArray(botNames) && botNames.length === 0) return [];
+  const targets = Array.isArray(botNames) && botNames.length > 0 ? botNames : [null];
+  const merged = [];
+  const seen = new Set();
+  let anySucceeded = false;
+
+  for (const botName of targets) {
+    const items = await querySingleBotNeedsYouCli(botName, execFileFn, orcaBin);
+    if (!Array.isArray(items)) continue;
+    anySucceeded = true;
+    for (const it of items) {
+      if (!it) continue;
+      const dedupeKey = String(it.uid || `${botName || ''}:${it.number || ''}`);
+      if (dedupeKey && seen.has(dedupeKey)) continue;
+      if (dedupeKey) seen.add(dedupeKey);
+      merged.push(it);
+    }
+  }
+
+  return anySucceeded ? merged : null;
+}
+
+function shouldRefreshBotList(now, lastSyncAt, cacheMs = BOT_LIST_CACHE_MS) {
+  return lastSyncAt === 0 || now - lastSyncAt >= cacheMs;
+}
+
+function updateBotListCache(prevNames, prevSyncAt, bots, now) {
+  // null/undefined means the CLI failed: keep the last known cache and retry later.
+  if (!Array.isArray(bots)) return { names: prevNames, syncAt: prevSyncAt };
+  // An empty array is a valid success (all bots paused, deleted, or none): clear the cache
+  // and stamp the sync so we do not re-query vanished bots every polling cycle.
+  return { names: bots, syncAt: now };
+}
+
+function buildNeedsYouEntries(items) {
+  const needsYou = [];
+  if (!Array.isArray(items)) return needsYou;
+  for (const it of items) {
+    if (!it) continue;
+    const st = String(it.status || '').toLowerCase();
+    if (st !== 'needs_you' && st !== 'needs-you') continue;
+    needsYou.push({
+      // uid is globally unique; number is only the bot-local ordinal and collides across bots.
+      id: `item:${it.uid || it.number}:v${it.version || 1}`,
+      number: it.number || 0,
+      title: stripMarkdown(it.title || '待处理事项', 48),
+      status: st,
+    });
+  }
+  return needsYou;
 }
 
 function queryWorktreePsCli(extraArgs = []) {
@@ -916,6 +1008,8 @@ export default async function activate(orca, testHooks = null) {
     permissionItems: [],
   };
   let lastItemsSyncAt = 0;
+  let cachedBotNames = [];
+  let lastBotListSyncAt = 0;
 
   let petChild = null;
   let launchInFlight = null;
@@ -1877,25 +1971,18 @@ export default async function activate(orca, testHooks = null) {
 
   async function refreshBotItems(force = false) {
     const now = Date.now();
-    if (!force && now - lastItemsSyncAt < 25000) return;
+    if (!force && now - lastItemsSyncAt < 20000) return;
     lastItemsSyncAt = now;
     try {
-      const items = await queryBotItemsCli();
-      if (!items) return;
-      const needsYou = [];
-      for (const it of items) {
-        if (!it) continue;
-        const st = String(it.status || '').toLowerCase();
-        if (st === 'needs_you' || st === 'needs-you') {
-          needsYou.push({
-            id: `item:${it.number || it.uid}:v${it.version || 1}`,
-            number: it.number || 0,
-            title: stripMarkdown(it.title || '待处理事项', 48),
-            status: st,
-          });
-        }
+      if (shouldRefreshBotList(now, lastBotListSyncAt)) {
+        const bots = await queryBotListCli();
+        const cache = updateBotListCache(cachedBotNames, lastBotListSyncAt, bots, now);
+        cachedBotNames = cache.names;
+        lastBotListSyncAt = cache.syncAt;
       }
-      attentionState.needsYou = needsYou;
+      const items = await queryBotItemsCli(cachedBotNames);
+      if (!items) return;
+      attentionState.needsYou = buildNeedsYouEntries(items);
     } catch {
       // non-fatal
     }
@@ -2725,13 +2812,13 @@ export default async function activate(orca, testHooks = null) {
     }),
   );
 
-  // Adaptive attention sync: 20s only while unread/needs-you exist (so reading in Orca/WeChat clears promptly),
-  // otherwise 120s for remote host / background items (keeps idle CPU ~0%)
+  // Adaptive attention sync: 20s while unread/needs-you exist (prompt clear), 25s when idle
+  // so newly flagged Needs-you items appear within <=30s while keeping idle CPU near 0%
   function scheduleAttentionSync() {
     if (disposed) return;
     if (attentionTimer) clearTimeout(attentionTimer);
     const hasPendingAttention = attentionState.unreadCount > 0 || attentionState.needsYou.length > 0;
-    const intervalMs = hasPendingAttention ? 20000 : 120000;
+    const intervalMs = hasPendingAttention ? ATTENTION_ACTIVE_POLL_MS : ATTENTION_IDLE_POLL_MS;
     attentionTimer = setTimeout(async () => {
       if (disposed) return;
       try {
@@ -2852,4 +2939,9 @@ export {
   recordDailySessionFailed,
   loadDailyStats,
   saveDailyStats,
+  queryBotListCli,
+  queryBotItemsCli,
+  shouldRefreshBotList,
+  updateBotListCache,
+  buildNeedsYouEntries,
 };

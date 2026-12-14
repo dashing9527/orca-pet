@@ -38,6 +38,11 @@ import activate, {
   recordDailySessionFailed,
   loadDailyStats,
   saveDailyStats,
+  queryBotListCli,
+  queryBotItemsCli,
+  shouldRefreshBotList,
+  updateBotListCache,
+  buildNeedsYouEntries,
 } from '../src/worker.mjs';
 
 function makeTempDir(prefix = 'orca-pet-test-') {
@@ -907,4 +912,98 @@ test('14. remote daily stats deduplicate by env+worktree and persist dedupe stat
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('15. queryBotListCli & queryBotItemsCli pass --bot and --status needs_you, merging across local bots', async () => {
+  const seenCalls = [];
+  const fakeExec = (_bin, args, _opts, cb) => {
+    seenCalls.push(args);
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return cb(null, JSON.stringify({
+        ok: true,
+        result: {
+          bots: [
+            { name: 'BotA', paused: false },
+            { name: 'BotPaused', paused: true },
+            { name: 'BotRemote', paused: false, server: { name: '192.168.1.106' } },
+            { name: 'BotB', paused: false },
+          ],
+        },
+      }));
+    }
+    if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+      const botIdx = args.indexOf('--bot');
+      const botName = botIdx >= 0 ? args[botIdx + 1] : '';
+      if (botName === 'BotA') {
+        return cb(null, JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              { uid: 'u-32', number: 32, title: 'Need review', status: 'needs_you', version: 66 },
+            ],
+          },
+        }));
+      }
+      if (botName === 'BotB') {
+        return cb(null, JSON.stringify({
+          ok: true,
+          result: {
+            items: [
+              { uid: 'u-32', number: 32, title: 'Need review', status: 'needs_you', version: 66 },
+              { uid: 'u-40', number: 40, title: 'Second ask', status: 'needs_you', version: 2 },
+            ],
+          },
+        }));
+      }
+    }
+    return cb(new Error('unexpected args'));
+  };
+
+  const bots = await queryBotListCli(fakeExec, 'orca.exe');
+  assert.deepEqual(bots, ['BotA', 'BotB']);
+
+  const items = await queryBotItemsCli(bots, fakeExec, 'orca.exe');
+  assert.equal(items.length, 2);
+  assert.equal(items[0].number, 32);
+  assert.equal(items[1].number, 40);
+  assert.ok(seenCalls.some((a) => a.includes('--bot') && a.includes('BotA') && a.includes('needs_you')));
+  assert.ok(seenCalls.some((a) => a.includes('--bot') && a.includes('BotB') && a.includes('needs_you')));
+});
+
+test('16. needsYou ids use uid, keeping same-number items from different bots distinct', () => {
+  const entries = buildNeedsYouEntries([
+    { uid: 'uid-a-1', number: 1, version: 1, status: 'needs_you', title: 'A item' },
+    { uid: 'uid-b-1', number: 1, version: 1, status: 'needs_you', title: 'B item' },
+    { uid: 'uid-b-2', number: 2, version: 3, status: 'needs_you', title: 'B item 2' },
+  ]);
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0].id, 'item:uid-a-1:v1');
+  assert.equal(entries[1].id, 'item:uid-b-1:v1');
+  assert.equal(entries[2].id, 'item:uid-b-2:v3');
+  assert.notEqual(entries[0].id, entries[1].id);
+
+  // Older payloads without uid still fall back to number.
+  const fallback = buildNeedsYouEntries([{ number: 7, version: 2, status: 'needs_you', title: 'legacy' }]);
+  assert.equal(fallback[0].id, 'item:7:v2');
+});
+
+test('17. empty bot list clears the cache and avoids vanished-bot/global queries', async () => {
+  const calls = [];
+  const fakeExec = (_bin, args, _opts, cb) => {
+    calls.push(args);
+    return cb(null, JSON.stringify({ ok: true, result: { items: [] } }));
+  };
+  const items = await queryBotItemsCli([], fakeExec, 'orca.exe');
+  assert.deepEqual(items, []);
+  assert.equal(calls.length, 0, 'empty bot list must not run the global bot item list');
+
+  const now = 1_000_000;
+  const cleared = updateBotListCache(['OldBot'], 100, [], now);
+  assert.deepEqual(cleared, { names: [], syncAt: now });
+  assert.equal(shouldRefreshBotList(now + 1, cleared.syncAt), false);
+  assert.equal(shouldRefreshBotList(now + 5 * 60 * 1000, cleared.syncAt), true);
+
+  // A failed list result keeps the previous cache so transient CLI failures do not erase it.
+  const kept = updateBotListCache(['OldBot'], 100, null, now);
+  assert.deepEqual(kept, { names: ['OldBot'], syncAt: 100 });
 });
