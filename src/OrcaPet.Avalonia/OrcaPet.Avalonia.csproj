@@ -6,6 +6,7 @@
     <Nullable>disable</Nullable>
     <RootNamespace>OrcaPet.Avalonia</RootNamespace>
     <AssemblyName>OrcaPet</AssemblyName>
+    <Version>1.0.9</Version>
     <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ServerGarbageCollection>false</ServerGarbageCollection>
