@@ -22,6 +22,14 @@ const SUMMARY_POLL_INTERVAL_MS = 30000;
 const MAX_RECENT_ACTIONS = 3;
 const CRASH_WINDOW_MS = 10 * 60 * 1000;
 const MAX_CRASHES_IN_WINDOW = 3;
+const CRASH_RESTART_DELAY_MS = 2000;
+const UNEXPECTED_EXIT_COOLDOWN_MS = 3000;
+const UNEXPECTED_EXIT_MAX_BACKOFF_MS = 300000;
+const ZERO_EXIT_WINDOW_MS = 30 * 60 * 1000;
+const MAX_ZERO_EXIT_RESTARTS_IN_WINDOW = 5;
+const PET_STABLE_RUN_RESET_MS = 60000;
+const PET_WATCHDOG_INTERVAL_MS = 30000;
+const USER_EXIT_FLAG_FILE = 'user-exit.flag';
 const FAILED_ITEM_TTL_MS = 30 * 60 * 1000;
 const TOOL_ERROR_DEDUPE_MS = 30 * 1000;
 const DISMISSED_FAILURES_FILE = 'dismissed-failures.json';
@@ -124,19 +132,142 @@ function getTodayKey() {
   return `${y}-${m}-${day}`;
 }
 
+function createFreshDailyStats(today = getTodayKey()) {
+  return {
+    date: today,
+    startedCount: 0,
+    completedCount: 0,
+    failedCount: 0,
+    totalDurationMs: 0,
+    startedKeys: [],
+    completedKeys: [],
+    failedKeys: [],
+    sessionDurations: {},
+  };
+}
+
+function toPublicDailyReport(stats) {
+  return {
+    date: (stats && stats.date) || getTodayKey(),
+    startedCount: Number(stats && stats.startedCount) || 0,
+    completedCount: Number(stats && stats.completedCount) || 0,
+    failedCount: Number(stats && stats.failedCount) || 0,
+    totalDurationMs: Number(stats && stats.totalDurationMs) || 0,
+  };
+}
+
+function resolveLocalDailySessionKey(ev, wsId = '', fallbackKey = '') {
+  // Keep the same priority as the activeItems key so start/finish always land on
+  // one daily key, even when an event carries only some of the id fields.
+  const raw =
+    (ev && (ev.terminalId || ev.paneKey || ev.sessionId || ev.orcaSessionId)) ||
+    wsId ||
+    fallbackKey ||
+    '';
+  const trimmed = String(raw).trim();
+  return trimmed ? `local:${trimmed}` : '';
+}
+
+function resolveRemoteDailySessionKey(envName, worktreeId, fallbackName = '') {
+  const env = String(envName || '').trim();
+  const wt = String(worktreeId || fallbackName || '').trim();
+  if (!env && !wt) return '';
+  return `remote:${env}:${wt}`;
+}
+
+function recordDailySessionStart(stats, sessionKey) {
+  if (!stats || !sessionKey) return false;
+  if (!Array.isArray(stats.startedKeys)) stats.startedKeys = [];
+  if (stats.startedKeys.includes(sessionKey)) return false;
+  stats.startedKeys.push(sessionKey);
+  stats.startedCount = (Number(stats.startedCount) || 0) + 1;
+  return true;
+}
+
+function recordDailySessionDuration(stats, sessionKey, startedAt, endedAt) {
+  if (!stats || !sessionKey) return 0;
+  if (!stats.sessionDurations || typeof stats.sessionDurations !== 'object' || Array.isArray(stats.sessionDurations)) {
+    stats.sessionDurations = {};
+  }
+  const endMs = Number(endedAt) || Date.now();
+  const startMs = Number(startedAt) || endMs;
+  const prev = stats.sessionDurations[sessionKey] || { durationMs: 0, lastEndAt: 0 };
+  const prevLastEnd = Math.max(0, Number(prev.lastEndAt) || 0);
+  const effectiveStart = Math.max(startMs, prevLastEnd);
+  const delta = Math.max(0, endMs - effectiveStart);
+  stats.sessionDurations[sessionKey] = {
+    durationMs: Math.max(0, Number(prev.durationMs) || 0) + delta,
+    lastEndAt: Math.max(prevLastEnd, endMs),
+  };
+  if (delta > 0) {
+    stats.totalDurationMs = Math.max(0, Number(stats.totalDurationMs) || 0) + delta;
+  }
+  return delta;
+}
+
+function recordDailySessionCompleted(stats, sessionKey, startedAt, endedAt) {
+  if (!stats || !sessionKey) return false;
+  let changed = false;
+  if (!Array.isArray(stats.completedKeys)) stats.completedKeys = [];
+  if (!stats.completedKeys.includes(sessionKey)) {
+    stats.completedKeys.push(sessionKey);
+    stats.completedCount = (Number(stats.completedCount) || 0) + 1;
+    changed = true;
+  }
+  const delta = recordDailySessionDuration(stats, sessionKey, startedAt, endedAt);
+  return changed || delta > 0;
+}
+
+function recordDailySessionFailed(stats, sessionKey, startedAt, endedAt) {
+  if (!stats || !sessionKey) return false;
+  let changed = false;
+  if (!Array.isArray(stats.failedKeys)) stats.failedKeys = [];
+  if (!stats.failedKeys.includes(sessionKey)) {
+    stats.failedKeys.push(sessionKey);
+    stats.failedCount = (Number(stats.failedCount) || 0) + 1;
+    changed = true;
+  }
+  const delta = startedAt != null ? recordDailySessionDuration(stats, sessionKey, startedAt, endedAt) : 0;
+  return changed || delta > 0;
+}
+
 function loadDailyStats(statsPath) {
   const today = getTodayKey();
-  const fresh = { date: today, startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
+  const fresh = createFreshDailyStats(today);
   try {
     if (fs.existsSync(statsPath)) {
       const parsed = JSON.parse(fs.readFileSync(statsPath, 'utf8'));
       if (parsed && parsed.date === today) {
+        const startedKeys = Array.isArray(parsed.startedKeys)
+          ? Array.from(new Set(parsed.startedKeys.map((k) => String(k || '').trim()).filter(Boolean)))
+          : [];
+        const completedKeys = Array.isArray(parsed.completedKeys)
+          ? Array.from(new Set(parsed.completedKeys.map((k) => String(k || '').trim()).filter(Boolean)))
+          : [];
+        const failedKeys = Array.isArray(parsed.failedKeys)
+          ? Array.from(new Set(parsed.failedKeys.map((k) => String(k || '').trim()).filter(Boolean)))
+          : [];
+        const sessionDurations = {};
+        if (parsed.sessionDurations && typeof parsed.sessionDurations === 'object' && !Array.isArray(parsed.sessionDurations)) {
+          for (const [k, v] of Object.entries(parsed.sessionDurations)) {
+            const key = String(k || '').trim();
+            if (!key || !v || typeof v !== 'object') continue;
+            sessionDurations[key] = {
+              durationMs: Math.max(0, Number(v.durationMs) || 0),
+              lastEndAt: Math.max(0, Number(v.lastEndAt) || 0),
+            };
+          }
+        }
         return {
           date: today,
-          startedCount: Number(parsed.startedCount) || 0,
-          completedCount: Number(parsed.completedCount) || 0,
-          failedCount: Number(parsed.failedCount) || 0,
-          totalDurationMs: Number(parsed.totalDurationMs) || 0,
+          startedCount: Math.max(startedKeys.length, Number(parsed.startedCount) || 0),
+          completedCount: Math.max(completedKeys.length, Number(parsed.completedCount) || 0),
+          failedCount: Math.max(failedKeys.length, Number(parsed.failedCount) || 0),
+          totalDurationMs: Math.max(0, Number(parsed.totalDurationMs) || 0),
+          startedKeys,
+          completedKeys,
+          failedKeys,
+          sessionDurations,
         };
       }
     }
@@ -741,7 +872,18 @@ function findLatestCrashLog(logsDir) {
   }
 }
 
-export default async function activate(orca) {
+export default async function activate(orca, testHooks = null) {
+  const spawnFn = (testHooks && typeof testHooks.spawn === 'function') ? testHooks.spawn : spawn;
+  const queryProcFn = (testHooks && typeof testHooks.queryPetProcessInfo === 'function') ? testHooks.queryPetProcessInfo : queryPetProcessInfo;
+  const killProcFn = (testHooks && typeof testHooks.killPetProcess === 'function') ? testHooks.killPetProcess : killPetProcess;
+  const discoverCandidatesFn = (testHooks && typeof testHooks.discoverRunningPetCandidates === 'function') ? testHooks.discoverRunningPetCandidates : discoverRunningPetCandidates;
+  const crashRestartDelayMs = (testHooks && Number.isFinite(testHooks.crashRestartDelayMs)) ? testHooks.crashRestartDelayMs : CRASH_RESTART_DELAY_MS;
+  const unexpectedExitCooldownMs = (testHooks && Number.isFinite(testHooks.unexpectedExitCooldownMs)) ? testHooks.unexpectedExitCooldownMs : UNEXPECTED_EXIT_COOLDOWN_MS;
+  const unexpectedExitMaxBackoffMs = (testHooks && Number.isFinite(testHooks.unexpectedExitMaxBackoffMs)) ? testHooks.unexpectedExitMaxBackoffMs : UNEXPECTED_EXIT_MAX_BACKOFF_MS;
+  const stableRunResetMs = (testHooks && Number.isFinite(testHooks.stableRunResetMs)) ? testHooks.stableRunResetMs : PET_STABLE_RUN_RESET_MS;
+  const watchdogIntervalMs = (testHooks && Number.isFinite(testHooks.watchdogIntervalMs)) ? testHooks.watchdogIntervalMs : PET_WATCHDOG_INTERVAL_MS;
+  const ignoreDisableAutostartEnv = Boolean(testHooks && testHooks.ignoreDisableAutostartEnv);
+
   let configuredPetRoot = '';
   let resolvedPetRoot = '';
   let petRootSource = 'unresolved';
@@ -756,6 +898,7 @@ export default async function activate(orca) {
   let lastEvent = null;
   let flushTimer = null;
   let restartTimer = null;
+  let petWatchdogTimer = null;
   let attentionTimer = null;
   let activeProgressTimer = null;
   let remotePollTimer = null;
@@ -778,9 +921,15 @@ export default async function activate(orca) {
   let launchInFlight = null;
   let userRequestedStop = false;
   let crashCircuitOpen = false;
+  let zeroExitCircuitOpen = false;
   let isPersistingSettings = false;
+  let unexpectedExitStreak = 0;
+  let lastPetLaunchAt = 0;
+  let lastUnexpectedLogAt = 0;
   /** @type {number[]} */
   let crashTimestamps = [];
+  /** @type {number[]} */
+  let zeroExitTimestamps = [];
 
   // Lightweight caches for instant panel getState (<5ms) without blocking on PowerShell/CLI
   let cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: 0 };
@@ -806,6 +955,8 @@ export default async function activate(orca) {
   const reportedFailureByKey = new Map();
   /** @type {Map<string, number>} */
   const recentToolErrorByKey = new Map();
+  /** @type {Map<string, string>} */
+  const activeDailyKeyByItemId = new Map();
   let lastKnownDismissedFailures = [];
 
   function getProjectRoot() {
@@ -828,6 +979,52 @@ export default async function activate(orca) {
     const binDir = getBinDir();
     return binDir ? path.join(binDir, 'orca-pet.cfg') : '';
   }
+  function getUserExitFlagPath() {
+    const binDir = getBinDir();
+    return binDir ? path.join(binDir, USER_EXIT_FLAG_FILE) : '';
+  }
+  function hasUserExitFlagOnDisk() {
+    const flagPath = getUserExitFlagPath();
+    if (!flagPath) return false;
+    try {
+      return fs.existsSync(flagPath);
+    } catch {
+      return false;
+    }
+  }
+  function isUserExitSuppressed() {
+    return userRequestedStop || hasUserExitFlagOnDisk();
+  }
+  function markUserRequestedStop(reason = 'panel-stop') {
+    userRequestedStop = true;
+    const flagPath = getUserExitFlagPath();
+    if (!flagPath) return;
+    try {
+      const dir = path.dirname(flagPath);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(flagPath, `reason=${sanitizeCfgToken(reason)}\r\nat=${new Date().toISOString()}\r\n`, 'utf8');
+    } catch {
+      // best-effort; in-memory userRequestedStop still guards current session
+    }
+  }
+  function clearUserRequestedStop() {
+    userRequestedStop = false;
+    const flagPath = getUserExitFlagPath();
+    if (!flagPath) return;
+    try {
+      if (fs.existsSync(flagPath)) fs.unlinkSync(flagPath);
+    } catch {
+      // best-effort
+    }
+  }
+  function isAutoStartEnabled() {
+    if (!ignoreDisableAutostartEnv && process.env.ORCA_PET_DISABLE_AUTOSTART === '1') {
+      return false;
+    }
+    const cfgPath = getCfgPath();
+    const cfg = cfgPath ? parseCfg(cfgPath) : parseCfg('');
+    return parseBool(cfg.AutoStart, true);
+  }
   function getSkinsDir() {
     if (!resolvedPetRoot) return '';
     const binSkins = path.join(resolvedPetRoot, 'bin', 'skins');
@@ -847,12 +1044,12 @@ export default async function activate(orca) {
     return resolvedPetRoot ? path.join(resolvedPetRoot, DISMISSED_FAILURES_FILE) : '';
   }
 
-  let dailyStats = { date: getTodayKey(), startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
+  let dailyStats = createFreshDailyStats();
 
   function ensureTodayStats() {
     const today = getTodayKey();
     if (dailyStats.date !== today) {
-      dailyStats = { date: today, startedCount: 0, completedCount: 0, failedCount: 0, totalDurationMs: 0 };
+      dailyStats = createFreshDailyStats(today);
       const statsPath = getDailyStatsPath();
       if (statsPath) saveDailyStats(statsPath, dailyStats);
     }
@@ -1058,7 +1255,7 @@ export default async function activate(orca) {
     lastBgRefreshAt = now;
     bgRefreshPromise = (async () => {
       try {
-        const candidates = await discoverRunningPetCandidates();
+        const candidates = await discoverCandidatesFn();
         if (disposed) return;
         await resolvePaths(true, candidates);
         syncCachedProcFromCandidates(candidates);
@@ -1069,6 +1266,113 @@ export default async function activate(orca) {
       }
     })();
     return bgRefreshPromise;
+  }
+
+  function scheduleUnexpectedExitRecovery(trigger, ranMs = 0) {
+    if (disposed || isUserExitSuppressed() || crashCircuitOpen || zeroExitCircuitOpen) return;
+    if (!isAutoStartEnabled()) return;
+
+    const now = Date.now();
+    if (ranMs >= stableRunResetMs) {
+      unexpectedExitStreak = 0;
+      zeroExitTimestamps = [];
+    }
+    unexpectedExitStreak += 1;
+
+    const exp = Math.min(unexpectedExitStreak - 1, 10);
+    const delayMs = Math.min(unexpectedExitMaxBackoffMs, unexpectedExitCooldownMs * (2 ** exp));
+    const atMaxBackoff = delayMs >= unexpectedExitMaxBackoffMs;
+    const shouldLog = unexpectedExitStreak <= 3 || !atMaxBackoff || (now - lastUnexpectedLogAt >= 60000);
+    if (shouldLog) {
+      lastUnexpectedLogAt = now;
+      const delaySec = Math.max(1, Math.round(delayMs / 1000));
+      orca.log(
+        `[pet-state-bridge] OrcaPet exited unexpectedly (${trigger}), restarting in ${delaySec}s (attempt=${unexpectedExitStreak}${atMaxBackoff ? ', capped' : ''})...`,
+      );
+    }
+
+    if (restartTimer) clearTimeout(restartTimer);
+    restartTimer = setTimeout(async () => {
+      restartTimer = null;
+      if (disposed || isUserExitSuppressed() || crashCircuitOpen || zeroExitCircuitOpen) return;
+      if (!isAutoStartEnabled()) return;
+      const res = await launchPet('unexpected-exit-recovery');
+      if (disposed || isUserExitSuppressed() || crashCircuitOpen || zeroExitCircuitOpen) return;
+      if (res && res.started) {
+        if (res.alreadyRunning) {
+          unexpectedExitStreak = 0;
+        }
+        return;
+      }
+      if (isAutoStartEnabled()) {
+        scheduleUnexpectedExitRecovery(`launch-failed:${(res && res.reason) || 'unknown'}`, 0);
+      }
+    }, delayMs);
+  }
+
+  function ensurePetWatchdog() {
+    if (disposed || petWatchdogTimer) return;
+    petWatchdogTimer = setInterval(() => {
+      void checkPetWatchdog();
+    }, watchdogIntervalMs);
+  }
+
+  async function checkPetWatchdog() {
+    if (disposed) return;
+    if (!resolvedPetRoot) return;
+    if (launchInFlight || restartTimer) return;
+
+    // Prefer child process exit events: skip external process checks whenever our spawned child is alive.
+    if (petChild && petChild.pid && !petChild.killed && petChild.exitCode === null) {
+      if (lastPetLaunchAt > 0 && Date.now() - lastPetLaunchAt >= stableRunResetMs) {
+        unexpectedExitStreak = 0;
+        zeroExitTimestamps = [];
+      }
+      return;
+    }
+
+    const suppressed = isUserExitSuppressed();
+    if (!suppressed) {
+      if (crashCircuitOpen || zeroExitCircuitOpen) return;
+      if (!isAutoStartEnabled()) return;
+    }
+
+    const exe = getPetExePath();
+    if (!exe || !fs.existsSync(exe)) return;
+
+    // If only the in-memory stop marker remains (the on-disk flag is gone) and a pet we
+    // did not spawn is alive, it was relaunched outside the panel (exe double-click /
+    // autostart / another launcher). The pet deletes bin/user-exit.flag at startup, so
+    // the stale in-memory suppression must not kill watchdog/crash self-healing for the
+    // rest of this session.
+    if (suppressed) {
+      if (!userRequestedStop || hasUserExitFlagOnDisk()) return;
+      const external = await queryProcFn(exe);
+      if (disposed || launchInFlight || restartTimer) return;
+      if (!external || !external.running) return;
+      clearUserRequestedStop();
+      crashCircuitOpen = false;
+      crashTimestamps = [];
+      zeroExitCircuitOpen = false;
+      zeroExitTimestamps = [];
+      unexpectedExitStreak = 0;
+      cachedProcInfo = { running: true, pid: external.pid, memoryMb: external.memoryMb || 0, checkedAt: Date.now() };
+      orca.log(`[pet-state-bridge] detected externally launched OrcaPet (pid=${external.pid}); cleared stale user-exit suppression, watchdog resumed.`);
+      return;
+    }
+
+    const info = await queryProcFn(exe);
+    if (disposed || launchInFlight || restartTimer || crashCircuitOpen || zeroExitCircuitOpen || isUserExitSuppressed()) return;
+    if (info && info.running) {
+      cachedProcInfo = { running: true, pid: info.pid, memoryMb: info.memoryMb || 0, checkedAt: Date.now() };
+      unexpectedExitStreak = 0;
+      zeroExitTimestamps = [];
+      return;
+    }
+
+    cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
+    if (!isAutoStartEnabled()) return;
+    scheduleUnexpectedExitRecovery('watchdog-missing', 0);
   }
 
   async function launchPet(reason) {
@@ -1085,26 +1389,43 @@ export default async function activate(orca) {
           return { started: false, reason: 'exe_missing' };
         }
 
+        if (isUserExitSuppressed()) {
+          return { started: false, reason: 'user_stopped' };
+        }
+
         ensureCfgStatePathAligned();
 
-        const existing = await queryPetProcessInfo(exe);
+        const existing = await queryProcFn(exe);
         if (existing.running) {
           cachedProcInfo = { running: true, pid: existing.pid, memoryMb: existing.memoryMb || 0, checkedAt: Date.now() };
           return { started: true, alreadyRunning: true, pid: existing.pid };
         }
 
-        userRequestedStop = false;
-        const child = spawn(exe, [], {
+        if (isUserExitSuppressed()) {
+          return { started: false, reason: 'user_stopped' };
+        }
+
+        const child = spawnFn(exe, [], {
           cwd: getBinDir(),
           detached: false,
           windowsHide: false,
           stdio: 'ignore',
         });
         petChild = child;
+        lastPetLaunchAt = Date.now();
         cachedProcInfo = { running: true, pid: child.pid || null, memoryMb: 0, checkedAt: Date.now() };
         orca.log(`[pet-state-bridge] launched OrcaPet.exe (${reason}) pid=${child.pid}`);
 
+        child.on('error', (err) => {
+          if (petChild === child) {
+            petChild = null;
+            cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
+          }
+          orca.log(`[pet-state-bridge] OrcaPet process error: ${err && err.message ? err.message : String(err)}`);
+        });
+
         child.on('exit', async (code) => {
+          const ranMs = lastPetLaunchAt > 0 ? Math.max(0, Date.now() - lastPetLaunchAt) : 0;
           if (petChild === child) {
             petChild = null;
             cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
@@ -1112,8 +1433,34 @@ export default async function activate(orca) {
           }
           if (disposed) return;
 
-          if (userRequestedStop || code === 0) {
-            orca.log(`[pet-state-bridge] OrcaPet exited normally (code=${code}), not restarting.`);
+          if (isUserExitSuppressed()) {
+            userRequestedStop = true;
+            orca.log(`[pet-state-bridge] OrcaPet exited by user (code=${code}), not restarting.`);
+            return;
+          }
+
+          if (code === 0) {
+            if (!isAutoStartEnabled()) {
+              orca.log(`[pet-state-bridge] OrcaPet exited normally (code=${code}), AutoStart disabled, not restarting.`);
+              return;
+            }
+            const now = Date.now();
+            if (ranMs >= stableRunResetMs) zeroExitTimestamps = [];
+            zeroExitTimestamps = zeroExitTimestamps.filter((ts) => now - ts <= ZERO_EXIT_WINDOW_MS);
+            zeroExitTimestamps.push(now);
+            if (zeroExitTimestamps.length > MAX_ZERO_EXIT_RESTARTS_IN_WINDOW) {
+              zeroExitCircuitOpen = true;
+              zeroExitTimestamps = [];
+              orca.log(
+                `[pet-state-bridge] code=0 auto-restart limit reached (${MAX_ZERO_EXIT_RESTARTS_IN_WINDOW} in 30m), stopping auto-restart. Another OrcaPet instance may hold the single-instance guard.`,
+              );
+              await notifyUser(
+                'Orca Pet 反复以 0 码退出',
+                `30 分钟内正常退出后自动重启超过 ${MAX_ZERO_EXIT_RESTARTS_IN_WINDOW} 次，已停止自动重启。若本机另有一份 OrcaPet 在运行，请只保留一份。`,
+              );
+              return;
+            }
+            scheduleUnexpectedExitRecovery('exit-code-0', ranMs);
             return;
           }
 
@@ -1132,14 +1479,14 @@ export default async function activate(orca) {
             return;
           }
 
-          orca.log(`[pet-state-bridge] OrcaPet crashed (code=${code}), restarting in 2s (${crashTimestamps.length}/${MAX_CRASHES_IN_WINDOW})...`);
+          orca.log(`[pet-state-bridge] OrcaPet crashed (code=${code}), restarting in ${Math.max(1, Math.round(crashRestartDelayMs / 1000))}s (${crashTimestamps.length}/${MAX_CRASHES_IN_WINDOW})...`);
           if (restartTimer) clearTimeout(restartTimer);
           restartTimer = setTimeout(() => {
             restartTimer = null;
-            if (!disposed && !userRequestedStop) {
+            if (!disposed && !isUserExitSuppressed()) {
               void launchPet('crash-recovery');
             }
-          }, 2000);
+          }, crashRestartDelayMs);
         });
 
         return { started: true, pid: child.pid };
@@ -1154,17 +1501,17 @@ export default async function activate(orca) {
   }
 
   async function stopPetByUser() {
-    userRequestedStop = true;
+    markUserRequestedStop('panel-stop');
     if (restartTimer) {
       clearTimeout(restartTimer);
       restartTimer = null;
     }
     let pid = petChild && petChild.pid ? petChild.pid : null;
     if (!pid) {
-      const info = await queryPetProcessInfo(getPetExePath());
+      const info = await queryProcFn(getPetExePath());
       if (info && info.pid) pid = info.pid;
     }
-    await killPetProcess(pid, getPetExePath());
+    await killProcFn(pid, getPetExePath());
     petChild = null;
     cachedProcInfo = { running: false, pid: null, memoryMb: 0, checkedAt: Date.now() };
     return { stopped: true };
@@ -1222,7 +1569,7 @@ export default async function activate(orca) {
 
     const candidates = Array.isArray(prediscoveredCandidates)
       ? prediscoveredCandidates
-      : (preferDiscovery ? await discoverRunningPetCandidates() : []);
+      : (preferDiscovery ? await discoverCandidatesFn() : []);
     discoveredCandidates = candidates;
     const runningAvalonia = candidates.filter((c) => c.isAvalonia);
     const staticFallback = pickStaticFallbackPetRoot();
@@ -1361,7 +1708,7 @@ export default async function activate(orca) {
         remoteOffline: Array.from(remoteOfflineSet),
         lastEvent,
         attention: attentionState,
-        dailyReport: dailyStats,
+        dailyReport: toPublicDailyReport(dailyStats),
       };
       const tmpPath = `${stateFilePath}.tmp.${process.pid}`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
@@ -1497,6 +1844,7 @@ export default async function activate(orca) {
       for (const [k, existing] of Array.from(activeItems.entries())) {
         if (existing.worktreeId === ws.id && !liveKeysInWs.has(k) && !k.startsWith('remote:')) {
           activeItems.delete(k);
+          activeDailyKeyByItemId.delete(k);
         }
       }
       // Remote machine fallback: if workspace.list reports status.state === 'working' on remote host but agents.list didn't return rows
@@ -1596,6 +1944,7 @@ export default async function activate(orca) {
         const botName = wt.bot || wsName;
         const wtId = wt.worktreeId || '';
         const wtUnread = Boolean(wt.unread);
+        const remoteDailyKey = resolveRemoteDailySessionKey(envName, wtId, wsName);
 
         let hasActiveAgent = false;
         if (Array.isArray(wt.agents)) {
@@ -1645,8 +1994,9 @@ export default async function activate(orca) {
 
             if (!prev) {
               ensureTodayStats();
-              dailyStats.startedCount += 1;
-              saveDailyStats(getDailyStatsPath(), dailyStats);
+              if (recordDailySessionStart(dailyStats, remoteDailyKey)) {
+                saveDailyStats(getDailyStatsPath(), dailyStats);
+              }
               recordEvent('started', item, actionStr || title);
               changed = true;
             } else if (actionUpdated) {
@@ -1683,6 +2033,10 @@ export default async function activate(orca) {
               lastActivityAt: startedAt,
             };
             remoteActiveItems.set(key, item);
+            ensureTodayStats();
+            if (recordDailySessionStart(dailyStats, remoteDailyKey)) {
+              saveDailyStats(getDailyStatsPath(), dailyStats);
+            }
             recordEvent('started', item, '远端工作区运行中');
             changed = true;
           }
@@ -1694,10 +2048,11 @@ export default async function activate(orca) {
       for (const [k, prev] of Array.from(remoteActiveItems.entries())) {
         if (k.startsWith(prefix) && !seenKeys.has(k)) {
           remoteActiveItems.delete(k);
+          const finishDailyKey = resolveRemoteDailySessionKey(envName, prev.worktreeId, prev.workspaceName || k);
           ensureTodayStats();
-          dailyStats.completedCount += 1;
-          dailyStats.totalDurationMs += Math.max(0, now - (prev.startedAt || now));
-          saveDailyStats(getDailyStatsPath(), dailyStats);
+          if (recordDailySessionCompleted(dailyStats, finishDailyKey, prev.startedAt || now, now)) {
+            saveDailyStats(getDailyStatsPath(), dailyStats);
+          }
           recordEvent('finished', prev, prev.title || '');
           changed = true;
         }
@@ -1877,7 +2232,7 @@ export default async function activate(orca) {
         },
         skins,
         process: proc,
-        dailyReport: dailyStats,
+        dailyReport: toPublicDailyReport(dailyStats),
         failures: {
           pending: pendingFailures,
           dismissed: dismissedFailures,
@@ -1929,6 +2284,9 @@ export default async function activate(orca) {
       await persistHealedSettings(resolvedPetRoot, configuredStateFilePath || '');
       saveCachedPetRoot(resolvedPetRoot);
       ensureCfgStatePathAligned();
+      // startupBootstrap clears the flag only when petRoot resolved; a later manual align
+      // is the same "fresh setup" moment, so drop any stale user-exit flag left behind.
+      clearUserRequestedStop();
       writeStateAtomic();
 
       return {
@@ -2024,14 +2382,22 @@ export default async function activate(orca) {
       if (action === 'start') {
         crashCircuitOpen = false;
         crashTimestamps = [];
+        zeroExitCircuitOpen = false;
+        zeroExitTimestamps = [];
+        unexpectedExitStreak = 0;
+        clearUserRequestedStop();
         return await launchPet('panel-start');
       }
       if (action === 'stop') return await stopPetByUser();
       if (action === 'restart') {
         crashCircuitOpen = false;
         crashTimestamps = [];
+        zeroExitCircuitOpen = false;
+        zeroExitTimestamps = [];
+        unexpectedExitStreak = 0;
         await stopPetByUser();
         await new Promise((r) => setTimeout(r, 250));
+        clearUserRequestedStop();
         return await launchPet('panel-restart');
       }
       if (action === 'resetPosition') {
@@ -2184,35 +2550,41 @@ export default async function activate(orca) {
 
       if (isWorkingState(ev.state)) {
         const isNewStart = !prev;
+        const dailyKey = resolveLocalDailySessionKey(ev, wsId, key);
         activeItems.set(key, item);
+        if (dailyKey) activeDailyKeyByItemId.set(key, dailyKey);
         if (isNewStart) {
           reportedFailureByKey.delete(key);
-          dailyStats.startedCount += 1;
-          saveDailyStats(getDailyStatsPath(), dailyStats);
+          if (recordDailySessionStart(dailyStats, dailyKey)) {
+            saveDailyStats(getDailyStatsPath(), dailyStats);
+          }
           recordEvent('started', item, resolvedTitle);
         }
       } else if (isAttentionState(ev.state)) {
         activeItems.delete(key);
+        activeDailyKeyByItemId.delete(key);
         recordEvent('permission', item, ev.state === 'waiting' ? '需要授权或确认，点此跳 Orca' : '任务受阻，点此跳 Orca 查看');
         void refreshBotItems(false).then(() => scheduleFlush(100));
       } else {
         const failed = ev.mainAgent && ev.mainAgent.outcome === 'failure';
+        const dailyKey = activeDailyKeyByItemId.get(key) || resolveLocalDailySessionKey(ev, wsId, key);
         if (prev) {
           activeItems.delete(key);
+          activeDailyKeyByItemId.delete(key);
           lastProgressByKey.delete(key);
-          const dur = Math.max(0, now - (prev.startedAt || now));
-          dailyStats.totalDurationMs += dur;
           if (failed) {
             reportedFailureByKey.set(key, { at: now });
-            dailyStats.failedCount += 1;
             const rec = recordFailedItem(prev, '任务执行失败，请查看');
-            saveDailyStats(getDailyStatsPath(), dailyStats);
+            if (recordDailySessionFailed(dailyStats, dailyKey, prev.startedAt || now, now)) {
+              saveDailyStats(getDailyStatsPath(), dailyStats);
+            }
             if (!rec.dismissed && !rec.duplicate) {
               recordEvent('error', prev, '执行出错，请查看');
             }
           } else {
-            dailyStats.completedCount += 1;
-            saveDailyStats(getDailyStatsPath(), dailyStats);
+            if (recordDailySessionCompleted(dailyStats, dailyKey, prev.startedAt || now, now)) {
+              saveDailyStats(getDailyStatsPath(), dailyStats);
+            }
             recordEvent('finished', prev, prev.title || '');
           }
         } else if (failed) {
@@ -2220,8 +2592,9 @@ export default async function activate(orca) {
             reportedFailureByKey.set(key, { at: now });
             const rec = recordFailedItem(item, '任务执行失败，请查看');
             if (!rec.dismissed && !rec.duplicate) {
-              dailyStats.failedCount += 1;
-              saveDailyStats(getDailyStatsPath(), dailyStats);
+              if (recordDailySessionFailed(dailyStats, dailyKey, null, now)) {
+                saveDailyStats(getDailyStatsPath(), dailyStats);
+              }
               recordEvent('error', item, '执行出错，请查看');
             }
           }
@@ -2332,6 +2705,7 @@ export default async function activate(orca) {
         for (const [key, item] of activeItems.entries()) {
           if (item.worktreeId === id) {
             activeItems.delete(key);
+            activeDailyKeyByItemId.delete(key);
             lastProgressByKey.delete(key);
             recordEvent('finished', item);
           }
@@ -2377,6 +2751,7 @@ export default async function activate(orca) {
           for (const [k, item] of Array.from(activeItems.entries())) {
             if (item.worktreeId && !activeWsIds.has(item.worktreeId)) {
               activeItems.delete(k);
+              activeDailyKeyByItemId.delete(k);
             }
           }
         }
@@ -2401,10 +2776,12 @@ export default async function activate(orca) {
       if (disposed) return;
       if (resolvedPetRoot) {
         ensureCfgStatePathAligned();
-        const cfg = getCfgPath() ? parseCfg(getCfgPath()) : parseCfg('');
-        if (parseBool(cfg.AutoStart, true) && process.env.ORCA_PET_DISABLE_AUTOSTART !== '1') {
+        clearUserRequestedStop();
+        unexpectedExitStreak = 0;
+        if (isAutoStartEnabled()) {
           await launchPet('orca-autostart');
         }
+        ensurePetWatchdog();
       } else {
         orca.log('[pet-state-bridge] petRoot unresolved on startup; waiting for manual align or running OrcaPet.exe.');
       }
@@ -2415,6 +2792,7 @@ export default async function activate(orca) {
       if (!disposed) {
         scheduleAttentionSync();
         scheduleRemotePoll();
+        ensurePetWatchdog();
       }
     }
   }
@@ -2431,6 +2809,10 @@ export default async function activate(orca) {
       if (restartTimer) {
         clearTimeout(restartTimer);
         restartTimer = null;
+      }
+      if (petWatchdogTimer) {
+        clearInterval(petWatchdogTimer);
+        petWatchdogTimer = null;
       }
       if (attentionTimer) {
         clearTimeout(attentionTimer);
@@ -2461,4 +2843,13 @@ export {
   writeCfg,
   loadDismissedFailures,
   saveDismissedFailures,
+  createFreshDailyStats,
+  toPublicDailyReport,
+  resolveLocalDailySessionKey,
+  resolveRemoteDailySessionKey,
+  recordDailySessionStart,
+  recordDailySessionCompleted,
+  recordDailySessionFailed,
+  loadDailyStats,
+  saveDailyStats,
 };

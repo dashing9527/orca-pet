@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +30,14 @@ import activate, {
   writeCfg,
   loadDismissedFailures,
   saveDismissedFailures,
+  createFreshDailyStats,
+  toPublicDailyReport,
+  resolveRemoteDailySessionKey,
+  recordDailySessionStart,
+  recordDailySessionCompleted,
+  recordDailySessionFailed,
+  loadDailyStats,
+  saveDailyStats,
 } from '../src/worker.mjs';
 
 function makeTempDir(prefix = 'orca-pet-test-') {
@@ -385,6 +394,516 @@ test('6. corrupt dismissed-failures.json preserves last known state and blocks o
     } finally {
       handle.dispose();
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function createFakeChild(pid) {
+  const ee = new EventEmitter();
+  ee.pid = pid;
+  ee.killed = false;
+  ee.exitCode = null;
+  ee.emitExit = (code) => {
+    ee.exitCode = code;
+    ee.emit('exit', code);
+  };
+  return ee;
+}
+
+async function waitUntil(pred, timeoutMs = 1500, stepMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  assert.fail(`waitUntil timed out after ${timeoutMs}ms`);
+}
+
+test('7. AutoStart=1 auto-restarts unexpected code=0 exit with backoff, and respects AutoStart=0', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-autostart'), { avalonia: true });
+    const cfgPath = path.join(petRoot, 'bin', 'orca-pet.cfg');
+    writeCfg(cfgPath, { AutoStart: '1' });
+
+    const children = [];
+    const spawnTimes = [];
+    let nextPid = 5000;
+
+    const { orca, logs } = createMockOrca({ petRoot });
+    const handle = await activate(orca, {
+      ignoreDisableAutostartEnv: true,
+      unexpectedExitCooldownMs: 30,
+      unexpectedExitMaxBackoffMs: 120,
+      stableRunResetMs: 5000,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      spawn: () => {
+        const ch = createFakeChild(nextPid++);
+        children.push(ch);
+        spawnTimes.push(Date.now());
+        return ch;
+      },
+    });
+    try {
+      await waitUntil(() => children.length === 1);
+
+      // 1st unexpected normal exit (code=0): should restart after ~30ms cooldown
+      const t1 = Date.now();
+      children[0].emitExit(0);
+      await waitUntil(() => children.length === 2);
+      const delay1 = spawnTimes[1] - t1;
+      assert.ok(delay1 >= 20, `expected cooldown >=20ms, got ${delay1}ms`);
+
+      // 2nd rapid unexpected exit: backoff should increase (~60ms)
+      const t2 = Date.now();
+      children[1].emitExit(0);
+      await waitUntil(() => children.length === 3);
+      const delay2 = spawnTimes[2] - t2;
+      assert.ok(delay2 >= 45, `expected backed-off delay >=45ms, got ${delay2}ms`);
+      assert.ok(logs.some((l) => l.includes('OrcaPet exited unexpectedly')));
+
+      // Turning AutoStart=0 stops restarting on next code=0 exit
+      writeCfg(cfgPath, { AutoStart: '0' });
+      children[2].emitExit(0);
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(children.length, 3);
+      assert.ok(logs.some((l) => l.includes('AutoStart disabled, not restarting')));
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('8. tray/panel user exit sets flag to suppress auto-restart; panel start & next Orca startup clear flag', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-user-exit'), { avalonia: true });
+    const binDir = path.join(petRoot, 'bin');
+    const flagPath = path.join(binDir, 'user-exit.flag');
+    writeCfg(path.join(binDir, 'orca-pet.cfg'), { AutoStart: '1' });
+
+    const children = [];
+    let nextPid = 6000;
+    const makeHooks = () => ({
+      ignoreDisableAutostartEnv: true,
+      unexpectedExitCooldownMs: 25,
+      unexpectedExitMaxBackoffMs: 100,
+      watchdogIntervalMs: 40,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {
+        const cur = children[children.length - 1];
+        if (cur && cur.exitCode === null) cur.emitExit(0);
+      },
+      spawn: () => {
+        const ch = createFakeChild(nextPid++);
+        children.push(ch);
+        return ch;
+      },
+    });
+
+    // Session 1: tray exit writes user-exit.flag -> plugin must NOT restart
+    const m1 = createMockOrca({ petRoot });
+    const h1 = await activate(m1.orca, makeHooks());
+    try {
+      await waitUntil(() => children.length === 1);
+
+      // Simulate tray/pet-menu ExitApp writing user-exit.flag before exiting with code 0
+      fs.writeFileSync(flagPath, 'reason=tray\r\n', 'utf8');
+      children[0].emitExit(0);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(children.length, 1, 'must not restart after tray user exit');
+      assert.equal(fs.existsSync(flagPath), true);
+
+      // User clicks Start in panel -> clears flag and launches pet
+      const startRes = await m1.handlers.get('pet.control')({ action: 'start' });
+      assert.equal(startRes.started, true);
+      assert.equal(children.length, 2);
+      assert.equal(fs.existsSync(flagPath), false);
+
+      // User clicks Stop in panel -> writes flag and must NOT restart
+      const stopRes = await m1.handlers.get('pet.control')({ action: 'stop' });
+      assert.equal(stopRes.stopped, true);
+      assert.equal(fs.existsSync(flagPath), true);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(children.length, 2, 'must not restart after panel stop');
+    } finally {
+      h1.dispose();
+    }
+
+    // Session 2 (next Orca startup): clears leftover user-exit.flag and auto-starts pet
+    assert.equal(fs.existsSync(flagPath), true);
+    const m2 = createMockOrca({ petRoot });
+    const h2 = await activate(m2.orca, makeHooks());
+    try {
+      await waitUntil(() => children.length === 3);
+      assert.equal(fs.existsSync(flagPath), false);
+    } finally {
+      h2.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('9. non-zero crash preserves existing self-healing and 3-crash circuit breaker', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-crash'), { avalonia: true });
+    writeCfg(path.join(petRoot, 'bin', 'orca-pet.cfg'), { AutoStart: '1' });
+
+    const children = [];
+    let nextPid = 7000;
+    const { orca, logs } = createMockOrca({ petRoot });
+    const handle = await activate(orca, {
+      ignoreDisableAutostartEnv: true,
+      crashRestartDelayMs: 20,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      spawn: () => {
+        const ch = createFakeChild(nextPid++);
+        children.push(ch);
+        return ch;
+      },
+    });
+    try {
+      await waitUntil(() => children.length === 1);
+
+      // Crashes 1..3 should auto-restart
+      for (let i = 0; i < 3; i += 1) {
+        children[i].emitExit(1);
+        await waitUntil(() => children.length === i + 2);
+      }
+
+      // Crash 4 within window trips circuit breaker and stops auto-restart
+      children[3].emitExit(1);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(children.length, 4);
+      assert.ok(logs.some((l) => l.includes('crash limit reached')));
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('10. lightweight watchdog skips polling while child is alive and recovers detached pet on exit', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-watchdog'), { avalonia: true });
+    writeCfg(path.join(petRoot, 'bin', 'orca-pet.cfg'), { AutoStart: '1' });
+
+    let externalRunning = true;
+    let queryCalls = 0;
+    const children = [];
+    let nextPid = 8000;
+
+    const { orca } = createMockOrca({ petRoot });
+    const handle = await activate(orca, {
+      ignoreDisableAutostartEnv: true,
+      unexpectedExitCooldownMs: 20,
+      watchdogIntervalMs: 30,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => {
+        queryCalls += 1;
+        return externalRunning
+          ? { running: true, pid: 4321, memoryMb: 40 }
+          : { running: false, pid: null, memoryMb: 0 };
+      },
+      killPetProcess: async () => {},
+      spawn: () => {
+        const ch = createFakeChild(nextPid++);
+        children.push(ch);
+        return ch;
+      },
+    });
+    try {
+      // Initial startup sees external pet already running -> no spawn yet
+      await waitUntil(() => queryCalls >= 1);
+      assert.equal(children.length, 0);
+
+      // External pet exits unexpectedly -> watchdog detects and spawns recovery child
+      externalRunning = false;
+      await waitUntil(() => children.length === 1);
+
+      // Once plugin owns petChild, watchdog skips external queryPetProcessInfo
+      const callsAfterSpawn = queryCalls;
+      await new Promise((r) => setTimeout(r, 110));
+      assert.equal(queryCalls, callsAfterSpawn, 'watchdog must skip external process polling while petChild is alive');
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('11. externally relaunched pet clears sticky user-exit suppression and watchdog resumes', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-external-relaunch'), { avalonia: true });
+    const binDir = path.join(petRoot, 'bin');
+    const flagPath = path.join(binDir, 'user-exit.flag');
+    writeCfg(path.join(binDir, 'orca-pet.cfg'), { AutoStart: '1' });
+
+    const children = [];
+    let nextPid = 9000;
+    let externalRunning = false;
+    const { orca, logs } = createMockOrca({ petRoot });
+    const handle = await activate(orca, {
+      ignoreDisableAutostartEnv: true,
+      unexpectedExitCooldownMs: 20,
+      unexpectedExitMaxBackoffMs: 40,
+      watchdogIntervalMs: 30,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => (externalRunning
+        ? { running: true, pid: 4321, memoryMb: 40 }
+        : { running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      spawn: () => {
+        const ch = createFakeChild(nextPid++);
+        children.push(ch);
+        return ch;
+      },
+    });
+    try {
+      await waitUntil(() => children.length === 1);
+
+      // Tray exit writes the flag, then exits with code 0 -> suppressed
+      fs.writeFileSync(flagPath, 'reason=tray\r\n', 'utf8');
+      children[0].emitExit(0);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(children.length, 1, 'must not restart after tray exit');
+
+      // Pet is relaunched outside the panel (double-click exe): it deletes the flag on startup
+      fs.unlinkSync(flagPath);
+      externalRunning = true;
+      await waitUntil(() => logs.some((l) => l.includes('detected externally launched OrcaPet')));
+      assert.equal(children.length, 1, 'external process must not cause a spawn');
+
+      // External process dies -> watchdog must recover it (proves suppression was cleared)
+      externalRunning = false;
+      await waitUntil(() => children.length === 2);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('12. code=0 exit circuit breaker stops auto-restart after 5 restarts in 30m and panel start resets it', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-zero-exit'), { avalonia: true });
+    writeCfg(path.join(petRoot, 'bin', 'orca-pet.cfg'), { AutoStart: '1' });
+
+    const children = [];
+    let nextPid = 9500;
+    const { orca, handlers, logs } = createMockOrca({ petRoot });
+    const handle = await activate(orca, {
+      ignoreDisableAutostartEnv: true,
+      unexpectedExitCooldownMs: 10,
+      unexpectedExitMaxBackoffMs: 20,
+      stableRunResetMs: 60 * 60 * 1000,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      spawn: () => {
+        const ch = createFakeChild(nextPid++);
+        children.push(ch);
+        return ch;
+      },
+    });
+    try {
+      await waitUntil(() => children.length === 1);
+
+      // Five code=0 exits within the window may auto-restart
+      for (let i = 0; i < 5; i += 1) {
+        children[i].emitExit(0);
+        await waitUntil(() => children.length === i + 2);
+      }
+
+      // The 6th code=0 exit within 30m trips the breaker
+      children[5].emitExit(0);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(children.length, 6, 'must stop auto-restart after the breaker trips');
+      assert.ok(logs.some((l) => l.includes('code=0 auto-restart limit reached')));
+
+      // Panel start explicitly resets the breaker
+      const startRes = await handlers.get('pet.control')({ action: 'start' });
+      assert.equal(startRes.started, true);
+      assert.equal(children.length, 7);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('13. daily report deduplicates local sessions across turns, failures, and overlapping durations without changing public contract', async () => {
+  const tmp = makeTempDir();
+  try {
+    const petRoot = createFakePetRoot(path.join(tmp, 'pet-daily'), { avalonia: true });
+    writeCfg(path.join(petRoot, 'bin', 'orca-pet.cfg'), { AutoStart: '0' });
+    const { orca, handlers, events } = createMockOrca({ petRoot });
+    const handle = await activate(orca);
+    try {
+      const onStatus = events.get('agent.status.changed');
+      assert.ok(typeof onStatus === 'function');
+
+      const t0 = Date.now() - 600000;
+      // Session A: 3 working->done turns, including a stale stateStartedAt on turn 2 and a failure on turn 3
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'working',
+        receivedAt: t0,
+        mainAgent: { stateStartedAt: t0 },
+      });
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'done',
+        receivedAt: t0 + 60000, // +60s
+        mainAgent: { stateStartedAt: t0 },
+      });
+      // Turn 2 with stale stateStartedAt = t0 (must NOT double-count the first 60s)
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'working',
+        receivedAt: t0 + 120000,
+        mainAgent: { stateStartedAt: t0 },
+      });
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'done',
+        receivedAt: t0 + 150000, // effective start = t0 + 60000 -> +90s (total 150s, not 210s)
+        mainAgent: { stateStartedAt: t0 },
+      });
+      // Turn 3 fails, and a 4th turn also fails -> failedCount must stay 1
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'working',
+        receivedAt: t0 + 200000,
+        mainAgent: { stateStartedAt: t0 + 200000 },
+      });
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'done',
+        receivedAt: t0 + 230000, // +30s
+        mainAgent: { outcome: 'failure', stateStartedAt: t0 + 200000 },
+      });
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'working',
+        receivedAt: t0 + 260000,
+        mainAgent: { stateStartedAt: t0 + 260000 },
+      });
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-a',
+        sessionId: 'sess-a',
+        state: 'done',
+        receivedAt: t0 + 270000, // +10s
+        mainAgent: { outcome: 'failure', stateStartedAt: t0 + 260000 },
+      });
+
+      // Session B: distinct sessionId counts separately
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-b',
+        sessionId: 'sess-b',
+        state: 'working',
+        receivedAt: t0 + 300000,
+        mainAgent: { stateStartedAt: t0 + 300000 },
+      });
+      await onStatus({
+        workspaceId: 'wt-1',
+        terminalId: 'term-b',
+        sessionId: 'sess-b',
+        state: 'done',
+        receivedAt: t0 + 340000, // +40s
+        mainAgent: { stateStartedAt: t0 + 300000 },
+      });
+
+      const state = await handlers.get('pet.getState')({});
+      assert.deepEqual(
+        Object.keys(state.dailyReport).sort(),
+        ['completedCount', 'date', 'failedCount', 'startedCount', 'totalDurationMs'],
+      );
+      assert.equal(state.dailyReport.startedCount, 2);
+      assert.equal(state.dailyReport.completedCount, 2);
+      assert.equal(state.dailyReport.failedCount, 1);
+      assert.equal(state.dailyReport.totalDurationMs, 60000 + 90000 + 30000 + 10000 + 40000);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('14. remote daily stats deduplicate by env+worktree and persist dedupe state across reload', () => {
+  const tmp = makeTempDir();
+  try {
+    const statsPath = path.join(tmp, 'daily-stats.json');
+    const stats = createFreshDailyStats();
+    const remoteKey = resolveRemoteDailySessionKey('prod-box', 'wt-alpha', 'alpha');
+    assert.equal(remoteKey, 'remote:prod-box:wt-alpha');
+
+    // Two overlapping agents in the same remote env+worktree only count once for start/complete and do not double-count overlap
+    assert.equal(recordDailySessionStart(stats, remoteKey), true);
+    assert.equal(recordDailySessionStart(stats, remoteKey), false);
+    assert.equal(recordDailySessionCompleted(stats, remoteKey, 1000, 5000), true); // +4000ms
+    assert.equal(recordDailySessionCompleted(stats, remoteKey, 2000, 6000), true); // overlap 2000..5000 skipped -> +1000ms
+    assert.equal(recordDailySessionFailed(stats, remoteKey, null, 7000), true);
+    assert.equal(recordDailySessionFailed(stats, remoteKey, null, 8000), false);
+
+    assert.equal(stats.startedCount, 1);
+    assert.equal(stats.completedCount, 1);
+    assert.equal(stats.failedCount, 1);
+    assert.equal(stats.totalDurationMs, 5000);
+
+    // Save & reload preserves dedupe state on the same day
+    saveDailyStats(statsPath, stats);
+    const reloaded = loadDailyStats(statsPath);
+    assert.equal(recordDailySessionStart(reloaded, remoteKey), false);
+    assert.equal(recordDailySessionCompleted(reloaded, remoteKey, 3000, 6000), false);
+    assert.equal(reloaded.startedCount, 1);
+    assert.equal(reloaded.completedCount, 1);
+    assert.equal(reloaded.failedCount, 1);
+    assert.equal(reloaded.totalDurationMs, 5000);
+
+    // Public projection keeps exact 5-field contract
+    const pub = toPublicDailyReport(reloaded);
+    assert.deepEqual(
+      Object.keys(pub).sort(),
+      ['completedCount', 'date', 'failedCount', 'startedCount', 'totalDurationMs'],
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

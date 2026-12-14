@@ -13,6 +13,58 @@ namespace OrcaPet.Core
             return Path.Combine(RuntimeLogger.GetBaseDirectory(), "orca-pet.cfg");
         }
 
+        public static string GetUserExitFlagPath(string overrideDir = null)
+        {
+            string dir = string.IsNullOrWhiteSpace(overrideDir) ? RuntimeLogger.GetBaseDirectory() : overrideDir;
+            return Path.Combine(dir, "user-exit.flag");
+        }
+
+        public static bool WriteUserExitFlag(string reason = "user", string overrideDir = null)
+        {
+            try
+            {
+                string path = GetUserExitFlagPath(overrideDir);
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+                string content = "reason=" + SanitizeCfgVal(string.IsNullOrWhiteSpace(reason) ? "user" : reason)
+                    + "\r\nat=" + DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) + "\r\n";
+                File.WriteAllText(path, content, Encoding.UTF8);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool ClearUserExitFlag(string overrideDir = null)
+        {
+            try
+            {
+                string path = GetUserExitFlagPath(overrideDir);
+                if (File.Exists(path))
+                    File.Delete(path);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool HasUserExitFlag(string overrideDir = null)
+        {
+            try
+            {
+                return File.Exists(GetUserExitFlagPath(overrideDir));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static AppSettings Load(string overridePath = null)
         {
             var settings = new AppSettings();

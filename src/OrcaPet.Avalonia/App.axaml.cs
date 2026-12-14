@@ -76,6 +76,7 @@ namespace OrcaPet.Avalonia
         {
             CrashLogger.Stage = "InitializingApp";
 
+            SettingsStore.ClearUserExitFlag();
             _settings = SettingsStore.Load();
             CrashLogger.CurrentSkinId = _settings.SkinId;
             _skinManager = new SkinManager();
@@ -209,7 +210,7 @@ namespace OrcaPet.Avalonia
             _petWindow.FinishToastToggled += v => ToggleToastFlag(() => _settings.ShowFinishToast = v);
             _petWindow.ResetPositionRequested += () => { _lastSelfSaveUtc = DateTime.UtcNow; _petWindow.ResetToBottomRight(); };
             _petWindow.HideRequested += TogglePetVisible;
-            _petWindow.ExitRequested += () => ExitApp(desktop);
+            _petWindow.ExitRequested += () => ExitApp(desktop, "pet-menu");
 
             // Wire tray events
             _tray.TogglePetRequested += TogglePetVisible;
@@ -229,7 +230,7 @@ namespace OrcaPet.Avalonia
             _tray.StartToastToggled += v => ToggleToastFlag(() => _settings.ShowStartToast = v);
             _tray.ProgressToastToggled += v => ToggleToastFlag(() => _settings.ShowProgressToast = v);
             _tray.FinishToastToggled += v => ToggleToastFlag(() => _settings.ShowFinishToast = v);
-            _tray.ExitRequested += () => ExitApp(desktop);
+            _tray.ExitRequested += () => ExitApp(desktop, "tray");
 
             // Watch orca-pet.cfg for hot updates from Orca sidebar panel
             StartCfgWatcher();
@@ -698,9 +699,10 @@ namespace OrcaPet.Avalonia
             catch { }
         }
 
-        private void ExitApp(IClassicDesktopStyleApplicationLifetime desktop)
+        private void ExitApp(IClassicDesktopStyleApplicationLifetime desktop, string reason = "user")
         {
             CrashLogger.Stage = "ShuttingDown";
+            SettingsStore.WriteUserExitFlag(reason);
             _dwellTimer?.Stop();
             _fallbackTimer?.Stop();
             _dndResumeTimer?.Stop();

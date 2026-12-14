@@ -168,6 +168,29 @@ namespace OrcaPet.Core.Tests
         }
 
         [Fact]
+        public void SettingsStore_UserExitFlag_WriteCheckClear()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "orca-pet-exit-flag-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                Assert.False(SettingsStore.HasUserExitFlag(tmpDir));
+                Assert.True(SettingsStore.WriteUserExitFlag("tray", tmpDir));
+                Assert.True(SettingsStore.HasUserExitFlag(tmpDir));
+                string content = File.ReadAllText(SettingsStore.GetUserExitFlagPath(tmpDir), Encoding.UTF8);
+                Assert.Contains("reason=tray", content);
+                Assert.True(SettingsStore.ClearUserExitFlag(tmpDir));
+                Assert.False(SettingsStore.HasUserExitFlag(tmpDir));
+                // Clearing when already absent is idempotent
+                Assert.True(SettingsStore.ClearUserExitFlag(tmpDir));
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        [Fact]
         public void SkinManager_EnforcesFolderContainmentAndPngOnly()
         {
             string tmpRoot = Path.Combine(Path.GetTempPath(), "orca-pet-skins-" + Guid.NewGuid().ToString("N"));

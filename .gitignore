@@ -8,6 +8,7 @@ TestResults/
 state.json
 daily-stats.json
 orca-pet.cfg
+dismissed-failures.json
 *.tmp.*
 local.overrides.json
 skins/local.overrides.json

@@ -252,9 +252,9 @@
     const mins = Math.round((Number(rep.totalDurationMs) || 0) / 60000);
     const durText = mins >= 60 ? `${Math.floor(mins / 60)} 小时 ${mins % 60} 分钟` : `${mins} 分钟`;
     const reportLines = [
-      `今日运行：${rep.startedCount || 0} 个任务（已完成 ${rep.completedCount || 0}）`,
-      `累计时长：${durText}`,
-      `执行失败：${rep.failedCount || 0} 个`,
+      `今日开工：${rep.startedCount || 0} 个会话（完成 ${rep.completedCount || 0}）`,
+      `会话累计时长：${durText}`,
+      `失败会话：${rep.failedCount || 0} 个`,
     ];
     const reportBox = $('dailyReportBox');
     clearChildren(reportBox);
