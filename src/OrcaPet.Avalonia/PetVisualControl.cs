@@ -814,17 +814,18 @@ namespace OrcaPet.Avalonia
             if (working)
             {
                 int tier = Math.Clamp(_workloadTier, 1, 3);
-                double spY1 = Math.Sin(_phase * 1.6) * 2.5;
-                DrawText(ctx, "✦", 12, UiPalette.Teal, new Point(76, 10 + spY1), FontWeight.Bold);
+                double spY1 = Math.Sin(_phase * 1.6) * 2.2;
+                double rightSparkY = _unreadOnlyCount > 0 ? 25.0 : 12.0;
+                DrawText(ctx, "✦", 12, UiPalette.Teal, new Point(78, rightSparkY + spY1), FontWeight.Bold);
                 if (tier >= 2)
                 {
-                    double spY2 = Math.Cos(_phase * 1.9) * 2.5;
-                    DrawText(ctx, "✦", 10, UiPalette.Sky, new Point(12, 14 + spY2), FontWeight.Bold);
+                    double spY2 = Math.Cos(_phase * 1.9) * 2.2;
+                    DrawText(ctx, "✦", 10, UiPalette.Sky, new Point(10, 18 + spY2), FontWeight.Bold);
                 }
                 if (tier >= 3)
                 {
-                    double spY3 = Math.Sin(_phase * 2.3 + 1.1) * 2.8;
-                    DrawText(ctx, "⚡", 10, UiPalette.YellowSoft, new Point(44, 2 + spY3), FontWeight.Bold);
+                    double spY3 = Math.Sin(_phase * 2.3 + 1.1) * 2.2;
+                    DrawText(ctx, "⚡", 10, UiPalette.YellowSoft, new Point(42, 1 + spY3), FontWeight.Bold);
                 }
             }
 
@@ -837,8 +838,8 @@ namespace OrcaPet.Avalonia
             else if (_unreadOnlyCount > 0 && !celebrating && !shakingError)
             {
                 string label = _unreadOnlyCount > 9 ? "•9+" : ("•" + _unreadOnlyCount);
-                ctx.DrawRectangle(UiPalette.PillBgDeep, UnreadOutlinePen, new Rect(64, 6, 26, 15), 7.5, 7.5);
-                DrawText(ctx, label, 9.5, UiPalette.Sky, new Point(68, 7.5), FontWeight.Bold);
+                ctx.DrawRectangle(UiPalette.PillBgDeep, UnreadOutlinePen, new Rect(66, 4, 26, 15), 7.5, 7.5);
+                DrawText(ctx, label, 9.5, UiPalette.Sky, new Point(70, 5.5), FontWeight.Bold);
             }
 
             if (shakingError)
