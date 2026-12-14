@@ -31,6 +31,7 @@ namespace OrcaPet.Avalonia
 
         private string _displayedSkinId;
         private PollSnapshot _lastSnapshot;
+        private int _waitingConfirmCount;
         private string _lastCountRenderSig = "";
 
         private PixelPoint _dragStartScreen;
@@ -58,6 +59,7 @@ namespace OrcaPet.Avalonia
         public event Action PetSingleClicked;
         public event Action PetDoubleClicked;
         public event Action DragStarted;
+        public event Func<PetMoodSnapshot> MoodSampleRequested;
         public event Action<string> SkinChangeRequested;
         public event Action<string> CountStyleChangeRequested;
         public event Action<bool> PrivacyModeToggled;
@@ -235,6 +237,8 @@ namespace OrcaPet.Avalonia
             _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(awakeMs) };
             _animTimer.Tick += (_, _) =>
             {
+                if (MoodSampleRequested != null)
+                    _visual.ApplyMood(MoodSampleRequested.Invoke());
                 double dt = _animTimer.Interval.TotalSeconds;
                 _visual.Tick(dt);
                 int desiredMs = _visual.IsBusy ? busyMs : (_visual.IsSleeping ? sleepMs : awakeMs);
@@ -296,6 +300,14 @@ namespace OrcaPet.Avalonia
             SyncMenuChecks();
         }
 
+        public void ApplyMood(PetMoodSnapshot mood)
+        {
+            _waitingConfirmCount = mood.WaitingConfirmCount;
+            _visual.ApplyMood(mood);
+            if (_lastSnapshot != null) RenderRunningCount(_lastSnapshot);
+        }
+
+        public void TriggerPoke() => _visual.TriggerPoke();
         public void TriggerCelebrate() => _visual.TriggerCelebrate(3.5);
         public void TriggerErrorShake() => _visual.TriggerErrorShake(4.0);
         public void SetAttentionVisual(bool hasNeedsYou, int unreadOnlyCount) => _visual.SetAttention(hasNeedsYou, unreadOnlyCount);
@@ -365,7 +377,7 @@ namespace OrcaPet.Avalonia
             bool connected = snapshot == null || snapshot.Connected;
             string style = (_settings.CountStyle ?? "A").Trim().ToUpperInvariant();
 
-            string sig = $"{style}|{count}|{connected}";
+            string sig = $"{style}|{count}|{connected}|{_waitingConfirmCount}";
             if (style == "C" && count > 0 && snapshot?.ActiveItems != null)
             {
                 int lim = Math.Min(5, snapshot.ActiveItems.Count);
@@ -392,7 +404,19 @@ namespace OrcaPet.Avalonia
                 return;
             }
 
-            if (count <= 0) return;
+            if (count <= 0)
+            {
+                if (_waitingConfirmCount > 0)
+                {
+                    _statusDotsPanel.Children.Add(new Ellipse { Width = 5, Height = 5, Fill = UiPalette.Amber, VerticalAlignment = VerticalAlignment.Center });
+                    _statusPillText.Text = _waitingConfirmCount > 1 ? $"待确认 {_waitingConfirmCount}" : "待确认";
+                    _statusPillText.Margin = new Thickness(4, 0, 0, 0);
+                    _statusPillText.Foreground = UiPalette.YellowSoft;
+                    _statusPill.BorderBrush = UiPalette.PillBorderAmber;
+                    _statusPill.IsVisible = true;
+                }
+                return;
+            }
 
             const int MaxIcons = 5;
             int shown = Math.Min(MaxIcons, count);
@@ -540,6 +564,7 @@ namespace OrcaPet.Avalonia
             if (!_isDragging && (Math.Abs(dx) > 4 || Math.Abs(dy) > 4))
             {
                 _isDragging = true;
+                _visual.SetDragging(true);
                 DragStarted?.Invoke();
             }
             if (_isDragging)
@@ -557,6 +582,7 @@ namespace OrcaPet.Avalonia
             if (_isDragging)
             {
                 _isDragging = false;
+                _visual.SetDragging(false);
                 ClampToWorkArea();
                 _settings.Left = Position.X;
                 _settings.Top = Position.Y;

@@ -23,6 +23,7 @@ namespace OrcaPet.Core
         private readonly AppSettings _settings;
         private readonly SkinManager _skinManager;
         private readonly string _dismissedFailuresPath;
+        private readonly PetMoodEngine _moodEngine = new PetMoodEngine();
 
         private bool _hasInitialBaseline;
         private int _prevRunningCount;
@@ -40,14 +41,24 @@ namespace OrcaPet.Core
         private int _missedDndStarted;
         private int _missedDndFinished;
         private int _missedDndErrors;
+        private bool _isPetHovered;
+        private string _currentPermissionSig = "";
+        private string _dismissedPermissionSig = "";
 
         public PollSnapshot LatestSnapshot { get; private set; }
+        public PetMoodEngine MoodEngine => _moodEngine;
+        public PetMoodSnapshot CurrentMood => _moodEngine.Current;
         public IReadOnlyList<NeedsYouItem> CurrentActiveNeedsYou => _currentActiveNeedsYou;
         public IReadOnlyList<FailedTaskItem> CurrentVisibleFailedItems => GetVisibleFailedItems(LatestSnapshot);
+        public int CurrentWaitingConfirmCount { get; private set; }
+        public bool HasWaitingConfirm => CurrentWaitingConfirmCount > 0;
+        public string CurrentWaitingConfirmSummary { get; private set; } = "";
+        public string CurrentWaitingConfirmWorktreeId { get; private set; } = "";
         public bool HasMissedDndEvents => (_missedDndStarted + _missedDndFinished + _missedDndErrors) > 0;
 
         public event Action<ToastNotification> ToastRequested;
         public event Action<int, string> PinnedNeedsYouRequested;
+        public event Action<int, string, string, bool> PinnedConfirmRequested;
         public event Action ClearPinnedNeedsYouRequested;
         public event Action<bool, int> AttentionVisualChanged;
         public event Action CelebrateRequested;
@@ -234,6 +245,74 @@ namespace OrcaPet.Core
             });
         }
 
+        public PetMoodSnapshot AdvanceMood(DateTime? utcNow = null) =>
+            _moodEngine.Tick(utcNow ?? DateTime.UtcNow);
+
+        public PetMoodSnapshot SetPetHovered(bool hovered, DateTime? utcNow = null)
+        {
+            _isPetHovered = hovered;
+            return _moodEngine.SetHovered(hovered, utcNow ?? DateTime.UtcNow);
+        }
+
+        public PetMoodSnapshot NotifyUserInteraction(DateTime? utcNow = null) =>
+            _moodEngine.RecordUserTouch(utcNow ?? DateTime.UtcNow);
+
+        /// <summary>
+        /// Resolves the most relevant worktree for quick-jump interaction:
+        /// permission worktree > needsYou (returns null so caller focuses Orca without guessing) >
+        /// visible failed task > most recent running task.
+        /// </summary>
+        public string ResolveMostRelevantWorktreeId()
+        {
+            PollSnapshot snap = LatestSnapshot;
+            if (snap == null) return null;
+
+            if ((snap.Attention?.PermissionCount ?? 0) > 0)
+            {
+                // Permission waiting with an empty worktree id does not belong to a specific worktree;
+                // return null so caller focuses Orca directly instead of guessing a failed/running worktree.
+                return !string.IsNullOrWhiteSpace(snap.Attention?.FirstPermissionWorktreeId)
+                    ? snap.Attention.FirstPermissionWorktreeId.Trim()
+                    : null;
+            }
+
+            if (_currentActiveNeedsYou.Count > 0)
+            {
+                // NeedsYou items are not tied to a specific worktree; focus Orca directly instead of guessing.
+                return null;
+            }
+
+            IReadOnlyList<FailedTaskItem> visibleFailed = CurrentVisibleFailedItems;
+            for (int i = 0; i < visibleFailed.Count; i++)
+            {
+                if (visibleFailed[i] != null && !string.IsNullOrWhiteSpace(visibleFailed[i].WorktreeId))
+                    return visibleFailed[i].WorktreeId.Trim();
+            }
+
+            if (snap.ActiveItems != null && snap.ActiveItems.Count > 0)
+            {
+                ActiveTaskItem newest = null;
+                for (int i = 0; i < snap.ActiveItems.Count; i++)
+                {
+                    ActiveTaskItem item = snap.ActiveItems[i];
+                    if (item == null || string.IsNullOrWhiteSpace(item.WorktreeId)) continue;
+                    if (newest == null || item.RecencyKey > newest.RecencyKey)
+                        newest = item;
+                }
+                if (newest != null) return newest.WorktreeId.Trim();
+            }
+
+            return null;
+        }
+
+        public void DismissCurrentPinnedConfirm()
+        {
+            if (!string.IsNullOrEmpty(_currentPermissionSig))
+                _dismissedPermissionSig = _currentPermissionSig;
+            if (_currentActiveNeedsYou.Count > 0)
+                DismissCurrentNeedsYou();
+        }
+
         public void DismissCurrentNeedsYou()
         {
             for (int i = 0; i < _currentActiveNeedsYou.Count; i++)
@@ -243,14 +322,29 @@ namespace OrcaPet.Core
             }
             _currentActiveNeedsYou.Clear();
             _settings.DismissedNeedsYou = string.Join(",", _dismissedNeedsYou);
+            RecomputeWaitingConfirm(LatestSnapshot);
             int unreadCount = LatestSnapshot?.Attention?.UnreadCount ?? 0;
-            AttentionVisualChanged?.Invoke(false, unreadCount);
+            _moodEngine.ApplySnapshot(
+                LatestSnapshot?.RunningCount ?? 0,
+                CurrentWaitingConfirmCount,
+                LatestSnapshot?.Connected ?? true,
+                _isPetHovered,
+                triggerCleanFinish: false,
+                triggerError: false,
+                DateTime.UtcNow);
+            AttentionVisualChanged?.Invoke(HasWaitingConfirm, unreadCount);
         }
 
-        public void ProcessSnapshot(PollSnapshot snap, bool isBubbleVisible, bool isPetVisible)
+        public void ProcessSnapshot(PollSnapshot snap, bool isBubbleVisible, bool isPetVisible) =>
+            ProcessSnapshot(snap, isBubbleVisible, isPetVisible, DateTime.UtcNow);
+
+        public void ProcessSnapshot(PollSnapshot snap, bool isBubbleVisible, bool isPetVisible, DateTime utcNow)
         {
             if (snap == null) return;
             LatestSnapshot = snap;
+
+            bool triggerCleanFinish = false;
+            bool triggerError = false;
 
             if (_hasInitialBaseline && snap.Connected)
             {
@@ -265,6 +359,7 @@ namespace OrcaPet.Core
                     {
                         if (!ShouldSuppressErrorAlert(snap, snap.LastEvent))
                         {
+                            triggerError = true;
                             ErrorShakeRequested?.Invoke();
                             string targetWt = snap.Attention?.FirstPermissionWorktreeId;
                             TryEmitToast(snap.LastEvent.Type, snap.LastEvent.WorkspaceName, snap.LastEvent.ShortAgentLabel,
@@ -336,7 +431,10 @@ namespace OrcaPet.Core
 
                 bool wasError = snap.LastEvent != null && string.Equals(snap.LastEvent.Type, "error", StringComparison.OrdinalIgnoreCase);
                 if (_prevRunningCount > 0 && snap.RunningCount == 0 && !wasError)
+                {
+                    triggerCleanFinish = true;
                     CelebrateRequested?.Invoke();
+                }
             }
             else if (!_hasInitialBaseline && snap.Connected)
             {
@@ -369,17 +467,34 @@ namespace OrcaPet.Core
                     }
                 }
 
-                int unreadCount = snap.Attention?.UnreadCount ?? 0;
-                bool hasNeedsYou = _currentActiveNeedsYou.Count > 0;
-                AttentionVisualChanged?.Invoke(hasNeedsYou, unreadCount);
+                RecomputeWaitingConfirm(snap);
 
-                if (hasNeedsYou && !isBubbleVisible && !IsInDnd())
+                int unreadCount = snap.Attention?.UnreadCount ?? 0;
+                bool hasWaitingConfirm = HasWaitingConfirm;
+                AttentionVisualChanged?.Invoke(hasWaitingConfirm, unreadCount);
+
+                if (hasWaitingConfirm && !isBubbleVisible && !IsInDnd())
                 {
-                    string summary = _currentActiveNeedsYou[0].Title;
-                    if (_currentActiveNeedsYou.Count > 1) summary += " 等";
-                    PinnedNeedsYouRequested?.Invoke(_currentActiveNeedsYou.Count, summary);
+                    bool isPermission = (snap.Attention?.PermissionCount ?? 0) > 0;
+                    bool permissionToastDismissed = isPermission
+                        && !string.IsNullOrEmpty(_currentPermissionSig)
+                        && string.Equals(_currentPermissionSig, _dismissedPermissionSig, StringComparison.OrdinalIgnoreCase);
+
+                    if (!permissionToastDismissed || _currentActiveNeedsYou.Count > 0)
+                    {
+                        bool showAsPermission = isPermission && !permissionToastDismissed;
+                        string summary = showAsPermission ? CurrentWaitingConfirmSummary : BuildNeedsYouSummary();
+                        string worktreeId = showAsPermission ? CurrentWaitingConfirmWorktreeId : "";
+                        int toastCount = showAsPermission ? CurrentWaitingConfirmCount : _currentActiveNeedsYou.Count;
+                        PinnedConfirmRequested?.Invoke(toastCount, summary, worktreeId, showAsPermission);
+                    }
+
+                    if (_currentActiveNeedsYou.Count > 0)
+                    {
+                        PinnedNeedsYouRequested?.Invoke(_currentActiveNeedsYou.Count, BuildNeedsYouSummary());
+                    }
                 }
-                else if (!hasNeedsYou)
+                else if (!hasWaitingConfirm)
                 {
                     ClearPinnedNeedsYouRequested?.Invoke();
                 }
@@ -392,6 +507,7 @@ namespace OrcaPet.Core
                         if (it.IsStuck(_settings.StuckMinutes) && !_alertedStuckIds.Contains(it.Id))
                         {
                             _alertedStuckIds.Add(it.Id);
+                            triggerError = true;
                             ErrorShakeRequested?.Invoke();
                             TryEmitToast("stuck", it.WorkspaceName, it.ShortAgentLabel, "",
                                 $"已 {_settings.StuckMinutes} 分钟无新动作，点此跳 Orca", it.WorktreeId, isBubbleVisible, isPetVisible);
@@ -400,8 +516,73 @@ namespace OrcaPet.Core
                     }
                 }
             }
+            else
+            {
+                _currentActiveNeedsYou.Clear();
+                _currentPermissionSig = "";
+                _dismissedPermissionSig = "";
+                CurrentWaitingConfirmCount = 0;
+                CurrentWaitingConfirmSummary = "";
+                CurrentWaitingConfirmWorktreeId = "";
+                AttentionVisualChanged?.Invoke(false, 0);
+                ClearPinnedNeedsYouRequested?.Invoke();
+            }
 
+            _moodEngine.ApplySnapshot(
+                snap.RunningCount,
+                CurrentWaitingConfirmCount,
+                snap.Connected,
+                _isPetHovered,
+                triggerCleanFinish,
+                triggerError,
+                utcNow);
             CrashLogger.RunningCount = snap.RunningCount;
+        }
+
+        private void RecomputeWaitingConfirm(PollSnapshot snap)
+        {
+            int permCount = Math.Max(0, snap?.Attention?.PermissionCount ?? 0);
+            CurrentWaitingConfirmCount = permCount + _currentActiveNeedsYou.Count;
+
+            if (permCount > 0)
+            {
+                string ws = !string.IsNullOrWhiteSpace(snap.Attention?.FirstPermissionWorkspace)
+                    ? snap.Attention.FirstPermissionWorkspace.Trim()
+                    : "Orca";
+                string wt = (snap.Attention?.FirstPermissionWorktreeId ?? "").Trim();
+                string nextPermSig = $"{permCount}|{wt}|{ws}";
+                if (!string.Equals(nextPermSig, _currentPermissionSig, StringComparison.OrdinalIgnoreCase))
+                {
+                    // A new or changed permission request resets any prior toast dismissal.
+                    _dismissedPermissionSig = "";
+                }
+                _currentPermissionSig = nextPermSig;
+                CurrentWaitingConfirmSummary = permCount > 1 ? $"{ws} 等等待授权或确认" : $"{ws} 等待授权或确认";
+                CurrentWaitingConfirmWorktreeId = wt;
+            }
+            else
+            {
+                _currentPermissionSig = "";
+                _dismissedPermissionSig = "";
+                if (_currentActiveNeedsYou.Count > 0)
+                {
+                    CurrentWaitingConfirmSummary = BuildNeedsYouSummary();
+                    CurrentWaitingConfirmWorktreeId = "";
+                }
+                else
+                {
+                    CurrentWaitingConfirmSummary = "";
+                    CurrentWaitingConfirmWorktreeId = "";
+                }
+            }
+        }
+
+        private string BuildNeedsYouSummary()
+        {
+            if (_currentActiveNeedsYou.Count == 0) return "";
+            string summary = _currentActiveNeedsYou[0].Title ?? "";
+            if (_currentActiveNeedsYou.Count > 1) summary += " 等";
+            return summary;
         }
 
         private void TryEmitToast(string evType, string wsName, string agentLabel, string toolName, string detail, string worktreeId, bool isBubbleVisible, bool isPetVisible)

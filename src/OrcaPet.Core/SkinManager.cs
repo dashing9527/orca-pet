@@ -221,6 +221,9 @@ namespace OrcaPet.Core
             CollectContainedPngs(skin.FolderPath, skin.BusyFrames, result.Busy);
             CollectContainedPngs(skin.FolderPath, skin.SleepFrames, result.Sleep);
             CollectContainedPngs(skin.FolderPath, skin.BlinkFrames, result.Blink);
+            CollectContainedPngs(skin.FolderPath, skin.WaitingFrames, result.Waiting);
+            CollectContainedPngs(skin.FolderPath, skin.DoneFrames, result.Done);
+            CollectContainedPngs(skin.FolderPath, skin.ErrorFrames, result.Error);
             return result;
         }
 
@@ -293,6 +296,11 @@ namespace OrcaPet.Core
                             ReadStringOrArray(framesEl, "busy", def.BusyFrames);
                             ReadStringOrArray(framesEl, "sleep", def.SleepFrames);
                             ReadStringOrArray(framesEl, "blink", def.BlinkFrames);
+                            ReadStringOrArray(framesEl, "waiting", def.WaitingFrames);
+                            if (def.WaitingFrames.Count == 0) ReadStringOrArray(framesEl, "confirm", def.WaitingFrames);
+                            ReadStringOrArray(framesEl, "done", def.DoneFrames);
+                            if (def.DoneFrames.Count == 0) ReadStringOrArray(framesEl, "happy", def.DoneFrames);
+                            ReadStringOrArray(framesEl, "error", def.ErrorFrames);
                         }
                     }
                 }
@@ -309,6 +317,9 @@ namespace OrcaPet.Core
                 AutoDiscoverFrames(folderPath, "busy", def.BusyFrames);
                 AutoDiscoverFrames(folderPath, "sleep", def.SleepFrames);
                 AutoDiscoverFrames(folderPath, "blink", def.BlinkFrames);
+                AutoDiscoverFrames(folderPath, "waiting", def.WaitingFrames);
+                AutoDiscoverFrames(folderPath, "done", def.DoneFrames);
+                AutoDiscoverFrames(folderPath, "error", def.ErrorFrames);
             }
 
             if (!File.Exists(jsonPath) && !def.HasExternalFrames)

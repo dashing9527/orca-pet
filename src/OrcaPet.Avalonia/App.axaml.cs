@@ -136,14 +136,14 @@ namespace OrcaPet.Avalonia
             {
                 EnsureToast().ShowToast(_petWindow, n, _settings.PrivacyMode);
             };
-            _controller.PinnedNeedsYouRequested += (count, summary) =>
+            _controller.PinnedConfirmRequested += (count, summary, worktreeId, isPermission) =>
             {
-                EnsureToast().ShowPinnedNeedsYou(_petWindow, count, summary, _settings.PrivacyMode);
+                EnsureToast().ShowPinnedNeedsYou(_petWindow, count, summary, _settings.PrivacyMode, worktreeId, isPermission);
             };
             _controller.ClearPinnedNeedsYouRequested += () => _toastWindow?.ClearPinned();
             _controller.AttentionVisualChanged += (hasNeedsYou, unread) => _petWindow.SetAttentionVisual(hasNeedsYou, unread);
-            _controller.CelebrateRequested += () => _petWindow.TriggerCelebrate();
-            _controller.ErrorShakeRequested += () => _petWindow.TriggerErrorShake();
+            _controller.CelebrateRequested += () => _petWindow.ApplyMood(_controller.CurrentMood);
+            _controller.ErrorShakeRequested += () => _petWindow.ApplyMood(_controller.CurrentMood);
             _controller.PersistenceWarningRequested += msg =>
             {
                 if (_petWindow != null && _petWindow.IsVisible && !string.IsNullOrWhiteSpace(msg))
@@ -164,11 +164,36 @@ namespace OrcaPet.Avalonia
             _stateWatcher.Start();
 
             // Wire pet events
-            _petWindow.HoverEntered += () => { _isPetHovered = true; ShowBubble(); };
-            _petWindow.HoverLeft += () => { _isPetHovered = false; ScheduleHideBubble(); };
-            _petWindow.DragStarted += () => { HideBubbleIfCreated(); HideToastIfCreated(); };
+            _petWindow.MoodSampleRequested += () => _controller.AdvanceMood();
+            _petWindow.HoverEntered += () =>
+            {
+                _isPetHovered = true;
+                _petWindow.ApplyMood(_controller.SetPetHovered(true));
+                ShowBubble();
+            };
+            _petWindow.HoverLeft += () =>
+            {
+                _isPetHovered = false;
+                _petWindow.ApplyMood(_controller.SetPetHovered(false));
+                ScheduleHideBubble();
+            };
+            _petWindow.DragStarted += () =>
+            {
+                _petWindow.ApplyMood(_controller.NotifyUserInteraction());
+                HideBubbleIfCreated();
+                HideToastIfCreated();
+            };
             _petWindow.PetSingleClicked += () =>
             {
+                _petWindow.ApplyMood(_controller.NotifyUserInteraction());
+                if (_controller.HasWaitingConfirm)
+                {
+                    _isBubblePinnedByClick = false;
+                    HideBubbleIfCreated();
+                    FocusMostRelevantTarget();
+                    return;
+                }
+                _petWindow.TriggerPoke();
                 if (IsBubbleVisible() && _isBubblePinnedByClick)
                 {
                     _isBubblePinnedByClick = false;
@@ -182,9 +207,10 @@ namespace OrcaPet.Avalonia
             };
             _petWindow.PetDoubleClicked += () =>
             {
+                _petWindow.ApplyMood(_controller.NotifyUserInteraction());
                 _isBubblePinnedByClick = false;
                 HideBubbleIfCreated();
-                PlatformInterop.FocusOrcaWindow();
+                FocusMostRelevantTarget();
             };
             _petWindow.FocusOrcaRequested += () => PlatformInterop.FocusOrcaWindow();
             _petWindow.RefreshRequested += TriggerManualRefresh;
@@ -259,6 +285,7 @@ namespace OrcaPet.Avalonia
 
             ApplyAutoSwitchSkin(snap, false);
             var visibleFailed = _controller.CurrentVisibleFailedItems;
+            _petWindow.ApplyMood(_controller.CurrentMood);
             _petWindow.ApplySnapshot(snap, visibleFailed.Count);
             _tray.UpdateStatus(snap.RunningCount, snap.Connected);
             if (IsBubbleVisible())
@@ -397,6 +424,15 @@ namespace OrcaPet.Avalonia
                 _poller.PollAsync(snap => Dispatcher.UIThread.Post(() => ApplySnapshotOnUi(snap)));
         }
 
+        private void FocusMostRelevantTarget()
+        {
+            string targetWt = _controller.ResolveMostRelevantWorktreeId();
+            if (!string.IsNullOrWhiteSpace(targetWt))
+                PlatformInterop.ActivateWorktreeAndFocusOrca(targetWt);
+            else
+                PlatformInterop.FocusOrcaWindow();
+        }
+
         private bool IsBubbleVisible() => _bubbleWindow != null && _bubbleWindow.IsVisible;
         private void HideBubbleIfCreated() { if (_bubbleWindow != null && _bubbleWindow.IsVisible) _bubbleWindow.Hide(); }
         private void HideToastIfCreated() { if (_toastWindow != null && _toastWindow.IsVisible) _toastWindow.Hide(); }
@@ -506,8 +542,10 @@ namespace OrcaPet.Avalonia
             _toastWindow.CopyPayloadRequested += CopyToClipboard;
             _toastWindow.PinnedDismissed += () =>
             {
-                _controller.DismissCurrentNeedsYou();
-                SaveSettingsSelf();
+                bool hadNeedsYou = _controller.CurrentActiveNeedsYou.Count > 0;
+                _controller.DismissCurrentPinnedConfirm();
+                if (hadNeedsYou)
+                    SaveSettingsSelf();
             };
             return _toastWindow;
         }

@@ -52,11 +52,17 @@ namespace OrcaPet.Core
         public List<string> BusyFrames { get; set; }
         public List<string> SleepFrames { get; set; }
         public List<string> BlinkFrames { get; set; }
+        public List<string> WaitingFrames { get; set; }
+        public List<string> DoneFrames { get; set; }
+        public List<string> ErrorFrames { get; set; }
 
         public bool HasExternalFrames =>
             (IdleFrames != null && IdleFrames.Count > 0)
             || (BusyFrames != null && BusyFrames.Count > 0)
-            || (SleepFrames != null && SleepFrames.Count > 0);
+            || (SleepFrames != null && SleepFrames.Count > 0)
+            || (WaitingFrames != null && WaitingFrames.Count > 0)
+            || (DoneFrames != null && DoneFrames.Count > 0)
+            || (ErrorFrames != null && ErrorFrames.Count > 0);
 
         public SkinDefinition()
         {
@@ -65,6 +71,9 @@ namespace OrcaPet.Core
             BusyFrames = new List<string>();
             SleepFrames = new List<string>();
             BlinkFrames = new List<string>();
+            WaitingFrames = new List<string>();
+            DoneFrames = new List<string>();
+            ErrorFrames = new List<string>();
             Fps = 6;
             Size = 96;
             FallbackBuiltin = BuiltinSkinKind.Orca;
@@ -78,9 +87,13 @@ namespace OrcaPet.Core
         public List<string> Busy { get; } = new List<string>();
         public List<string> Sleep { get; } = new List<string>();
         public List<string> Blink { get; } = new List<string>();
+        public List<string> Waiting { get; } = new List<string>();
+        public List<string> Done { get; } = new List<string>();
+        public List<string> Error { get; } = new List<string>();
 
         public bool HasAnyValidFrame =>
-            Idle.Count > 0 || Busy.Count > 0 || Sleep.Count > 0;
+            Idle.Count > 0 || Busy.Count > 0 || Sleep.Count > 0
+            || Waiting.Count > 0 || Done.Count > 0 || Error.Count > 0;
     }
 
     public class ActiveTaskItem

@@ -261,19 +261,21 @@ namespace OrcaPet.Avalonia
             _autoHideTimer.Start();
         }
 
-        public void ShowPinnedNeedsYou(PetWindow petWindow, int count, string summary, bool privacyMode)
+        public void ShowPinnedNeedsYou(PetWindow petWindow, int count, string summary, bool privacyMode, string targetWorktreeId = null, bool isPermission = false)
         {
             if (petWindow == null || !petWindow.IsVisible || count <= 0) return;
 
             _isPinned = true;
-            _targetWorktreeId = null;
+            _targetWorktreeId = targetWorktreeId;
             _autoHideTimer.Stop();
             _copyBtn.IsVisible = false;
             _closeBtn.IsVisible = true;
 
             _dot.Fill = UiPalette.Amber;
             _card.BorderBrush = UiPalette.Amber;
-            _headline.Text = $"有 {count} 条待办需要您处理";
+            _headline.Text = isPermission
+                ? (count > 1 ? $"有 {count} 项等待授权/确认" : "等待人工授权/确认")
+                : $"有 {count} 条待办需要您处理";
 
             string cleanSub = privacyMode ? "点击切到 Orca 查看（隐私模式）" : TextCleaner.Clean(summary, 54);
             _subline.Text = string.IsNullOrWhiteSpace(cleanSub) ? "点击切到 Orca 查看" : cleanSub;

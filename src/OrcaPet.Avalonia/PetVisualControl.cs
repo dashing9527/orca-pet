@@ -17,8 +17,13 @@ namespace OrcaPet.Avalonia
         public List<Bitmap> Busy { get; } = new List<Bitmap>();
         public List<Bitmap> Sleep { get; } = new List<Bitmap>();
         public List<Bitmap> Blink { get; } = new List<Bitmap>();
+        public List<Bitmap> Waiting { get; } = new List<Bitmap>();
+        public List<Bitmap> Done { get; } = new List<Bitmap>();
+        public List<Bitmap> Error { get; } = new List<Bitmap>();
 
-        public bool HasAnyValidFrame => Idle.Count > 0 || Busy.Count > 0 || Sleep.Count > 0;
+        public bool HasAnyValidFrame =>
+            Idle.Count > 0 || Busy.Count > 0 || Sleep.Count > 0
+            || Waiting.Count > 0 || Done.Count > 0 || Error.Count > 0;
 
         public static LoadedAvaloniaSkinFrames Load(ResolvedSkinFramePaths paths)
         {
@@ -29,6 +34,9 @@ namespace OrcaPet.Avalonia
             LoadList(paths.Busy, frames.Busy, w);
             LoadList(paths.Sleep, frames.Sleep, w);
             LoadList(paths.Blink, frames.Blink, w);
+            LoadList(paths.Waiting, frames.Waiting, w);
+            LoadList(paths.Done, frames.Done, w);
+            LoadList(paths.Error, frames.Error, w);
             return frames;
         }
 
@@ -52,6 +60,9 @@ namespace OrcaPet.Avalonia
             DisposeList(Busy);
             DisposeList(Sleep);
             DisposeList(Blink);
+            DisposeList(Waiting);
+            DisposeList(Done);
+            DisposeList(Error);
         }
 
         private static void DisposeList(List<Bitmap> list)
@@ -103,6 +114,8 @@ namespace OrcaPet.Avalonia
         private static readonly Pen EyeClosedPen = new Pen(new ImmutableSolidColorBrush(Color.FromRgb(15, 23, 42)), 1.8, lineCap: PenLineCap.Round);
         private static readonly Pen EyeClosedLightPen = new Pen(new ImmutableSolidColorBrush(Color.FromRgb(226, 232, 240)), 1.8, lineCap: PenLineCap.Round);
         private static readonly Pen CyanClosedPen = new Pen(WispCyan, 1.8, lineCap: PenLineCap.Round);
+        private static readonly Pen AmberEyePen = new Pen(UiPalette.Amber, 1.8, lineCap: PenLineCap.Round);
+        private static readonly Pen CoralEyePen = new Pen(UiPalette.Coral, 1.9, lineCap: PenLineCap.Round);
         private static readonly Pen QuestionOutlinePen = new Pen(UiPalette.DarkInk, 1.2);
         private static readonly Pen UnreadOutlinePen = new Pen(UiPalette.Sky, 1.0);
         private static readonly IBrush SweatBrush = new ImmutableSolidColorBrush(Color.FromRgb(56, 189, 248));
@@ -122,10 +135,19 @@ namespace OrcaPet.Avalonia
         private bool _isBusy;
         private bool _isConnected = true;
         private bool _isHovered;
+        private bool _isDragging;
         private bool _hasNeedsYou;
         private int _unreadOnlyCount;
         private double _celebrateRemaining;
         private double _errorShakeRemaining;
+        private double _pokeRemaining;
+        private double _dropBounceRemaining;
+
+        private bool _useMoodEngine;
+        private PetMoodSnapshot _mood = new PetMoodSnapshot(PetMoodKind.Idle, 0, 0, true, false);
+        private PetMoodKind _activeMood = PetMoodKind.Idle;
+        private int _workloadTier;
+        private double _renderOpacity = 1.0;
 
         private double _phase;
         private double _idleSeconds;
@@ -141,16 +163,28 @@ namespace OrcaPet.Avalonia
         private double _swayX;
         private double _tiltDeg;
         private double _hoverScale = 1.0;
+        private double _scaleX = 1.0;
+        private double _scaleY = 1.0;
         private double _shadowScale = 1.0;
         private double _tailAngle;
         private double _finAngle;
+        private double _raiseWave;
         private bool _isSleeping;
         private bool _isBlinking;
         private Bitmap _currentExternalBitmap;
 
         public SkinDefinition CurrentSkin => _skin;
-        public bool IsBusy => _isBusy || _celebrateRemaining > 0 || _errorShakeRemaining > 0;
-        public bool IsSleeping => !_isBusy && _celebrateRemaining <= 0 && _errorShakeRemaining <= 0 && !_hasNeedsYou && _idleSeconds >= 4.0 && !_isHovered;
+        public PetMoodKind CurrentMood => _activeMood;
+        public bool IsBusy =>
+            _activeMood == PetMoodKind.Working
+            || _activeMood == PetMoodKind.Completed
+            || _activeMood == PetMoodKind.Error
+            || _activeMood == PetMoodKind.WaitingConfirm
+            || _activeMood == PetMoodKind.Waking
+            || _isDragging
+            || _pokeRemaining > 0
+            || _dropBounceRemaining > 0;
+        public bool IsSleeping => _activeMood == PetMoodKind.Sleeping && !_isHovered && !_isDragging && _pokeRemaining <= 0;
 
         public PetVisualControl(SkinDefinition initialSkin, LoadedAvaloniaSkinFrames initialFrames)
         {
@@ -186,6 +220,18 @@ namespace OrcaPet.Avalonia
             _currentExternalBitmap = null;
         }
 
+        public void ApplyMood(PetMoodSnapshot mood)
+        {
+            _useMoodEngine = true;
+            _mood = mood;
+            _isBusy = mood.Mood == PetMoodKind.Working;
+            _isConnected = mood.IsConnected;
+            _hasNeedsYou = mood.WaitingConfirmCount > 0;
+            _workloadTier = mood.WorkloadTier;
+            _activeMood = mood.Mood;
+            _isSleeping = mood.Mood == PetMoodKind.Sleeping && !_isHovered && !_isDragging;
+        }
+
         public void SetState(bool isBusy, bool isConnected)
         {
             if (isBusy && !_isBusy) _idleSeconds = 0;
@@ -194,6 +240,22 @@ namespace OrcaPet.Avalonia
         }
 
         public void SetHovered(bool hovered) => _isHovered = hovered;
+
+        public void SetDragging(bool dragging)
+        {
+            if (_isDragging && !dragging)
+                _dropBounceRemaining = 0.28;
+            _isDragging = dragging;
+            if (dragging) _idleSeconds = 0;
+            InvalidateVisual();
+        }
+
+        public void TriggerPoke()
+        {
+            _pokeRemaining = 0.26;
+            _idleSeconds = 0;
+            InvalidateVisual();
+        }
 
         public void TriggerCelebrate(double seconds)
         {
@@ -219,22 +281,49 @@ namespace OrcaPet.Avalonia
         {
             if (_celebrateRemaining > 0) _celebrateRemaining = Math.Max(0, _celebrateRemaining - dt);
             if (_errorShakeRemaining > 0) _errorShakeRemaining = Math.Max(0, _errorShakeRemaining - dt);
+            if (_pokeRemaining > 0) _pokeRemaining = Math.Max(0, _pokeRemaining - dt);
+            if (_dropBounceRemaining > 0) _dropBounceRemaining = Math.Max(0, _dropBounceRemaining - dt);
 
-            bool celebrating = _celebrateRemaining > 0;
-            bool shakingError = _errorShakeRemaining > 0;
+            if (_useMoodEngine)
+            {
+                _activeMood = _mood.Mood;
+                _workloadTier = _mood.WorkloadTier;
+                _isSleeping = _activeMood == PetMoodKind.Sleeping && !_isHovered && !_isDragging;
+            }
+            else
+            {
+                if (_isBusy || _celebrateRemaining > 0 || _errorShakeRemaining > 0 || _hasNeedsYou || _isDragging)
+                    _idleSeconds = 0;
+                else
+                    _idleSeconds += dt;
 
-            _phase += dt * ((_isBusy || celebrating || shakingError) ? 6.0 : 2.1);
+                if (_errorShakeRemaining > 0) _activeMood = PetMoodKind.Error;
+                else if (_hasNeedsYou) _activeMood = PetMoodKind.WaitingConfirm;
+                else if (_celebrateRemaining > 0) _activeMood = PetMoodKind.Completed;
+                else if (_isBusy) { _activeMood = PetMoodKind.Working; _workloadTier = Math.Max(1, _workloadTier); }
+                else if (_idleSeconds >= 4.0 && !_isHovered && !_isDragging) _activeMood = PetMoodKind.Sleeping;
+                else _activeMood = PetMoodKind.Idle;
+                _isSleeping = _activeMood == PetMoodKind.Sleeping;
+            }
+
+            bool shakingError = _activeMood == PetMoodKind.Error;
+            bool waitingConfirm = _activeMood == PetMoodKind.WaitingConfirm;
+            bool celebrating = _activeMood == PetMoodKind.Completed;
+            bool working = _activeMood == PetMoodKind.Working;
+            bool waking = _activeMood == PetMoodKind.Waking;
+
+            double phaseSpeed = 2.1;
+            if (shakingError) phaseSpeed = 7.2;
+            else if (celebrating) phaseSpeed = 6.4;
+            else if (waitingConfirm) phaseSpeed = 5.2;
+            else if (working) phaseSpeed = 5.4 + Math.Clamp(_workloadTier, 1, 3) * 1.1;
+            else if (waking) phaseSpeed = 5.0;
+
+            _phase += dt * phaseSpeed;
             if (_phase > Math.PI * 200) _phase -= Math.PI * 200;
 
-            if (_isBusy || celebrating || shakingError || _hasNeedsYou)
-                _idleSeconds = 0;
-            else
-                _idleSeconds += dt;
-
-            _isSleeping = !_isBusy && !celebrating && !shakingError && !_hasNeedsYou && _idleSeconds >= 4.0 && !_isHovered;
-
             _isBlinking = false;
-            if (!_isSleeping)
+            if (!_isSleeping && !shakingError && !celebrating)
             {
                 if (_blinkRemaining > 0)
                 {
@@ -253,11 +342,28 @@ namespace OrcaPet.Avalonia
                 }
             }
 
-            if (shakingError)
+            _scaleX = 1.0;
+            _scaleY = 1.0;
+            _raiseWave = 0.0;
+
+            if (_isDragging)
+            {
+                _bobY = -5.5 + Math.Sin(_phase * 1.2) * 1.2;
+                _swayX = Math.Sin(_phase * 1.4) * 2.2;
+                _tiltDeg = Math.Sin(_phase * 1.4) * 8.5;
+            }
+            else if (shakingError)
             {
                 _bobY = 1.5;
                 _swayX = Math.Sin(_phase * 3.4) * 3.8;
                 _tiltDeg = Math.Sin(_phase * 3.4) * 6.5;
+            }
+            else if (waitingConfirm)
+            {
+                _bobY = -Math.Abs(Math.Sin(_phase * 0.9)) * 3.2;
+                _swayX = Math.Sin(_phase * 0.6) * 1.4;
+                _tiltDeg = -5.5 + Math.Sin(_phase * 0.9) * 2.2;
+                _raiseWave = Math.Sin(_phase * 1.9);
             }
             else if (celebrating)
             {
@@ -265,21 +371,26 @@ namespace OrcaPet.Avalonia
                 _swayX = Math.Sin(_phase * 0.7) * 3.0;
                 _tiltDeg = Math.Sin(_phase * 1.4) * 7.5;
             }
-            else if (_isBusy)
+            else if (working)
             {
-                _bobY = -Math.Abs(Math.Sin(_phase)) * 5.2;
-                _swayX = Math.Sin(_phase * 0.5) * 4.5;
-                _tiltDeg = Math.Sin(_phase * 0.5) * 4.2;
+                int tier = Math.Clamp(_workloadTier, 1, 3);
+                double amp = 4.2 + tier * 0.9;
+                _bobY = -Math.Abs(Math.Sin(_phase)) * amp;
+                _swayX = Math.Sin(_phase * 0.5) * (3.2 + tier * 0.8);
+                _tiltDeg = Math.Sin(_phase * 0.5) * (3.2 + tier * 0.9);
             }
-            else if (_hasNeedsYou)
+            else if (waking)
             {
-                _bobY = Math.Sin(_phase) * 1.8;
+                double stretch = Math.Sin(_phase * 1.6) * 0.07;
+                _scaleX = 1.0 - stretch * 0.6;
+                _scaleY = 1.0 + Math.Abs(stretch) * 1.2;
+                _bobY = -Math.Abs(Math.Sin(_phase * 1.6)) * 3.5;
                 _swayX = 0;
-                _tiltDeg = 7.5 + Math.Sin(_phase * 0.8) * 1.5;
+                _tiltDeg = Math.Sin(_phase * 1.6) * 4.0;
             }
             else if (_isSleeping)
             {
-                _bobY = Math.Sin(_phase * 0.65) * 1.4 + 2.0;
+                _bobY = Math.Sin(_phase * 0.65) * 1.4 + 2.2;
                 _swayX = 0;
                 _tiltDeg = -3.0 + Math.Sin(_phase * 0.65) * 1.0;
             }
@@ -290,12 +401,38 @@ namespace OrcaPet.Avalonia
                 _tiltDeg = Math.Sin(_phase * 0.35) * 1.6;
             }
 
-            double targetScale = _isHovered ? 1.05 : 1.0;
+            if (_pokeRemaining > 0)
+            {
+                double p = Math.Sin((_pokeRemaining / 0.26) * Math.PI);
+                _scaleX *= 1.0 + p * 0.11;
+                _scaleY *= 1.0 - p * 0.10;
+                _bobY += p * 2.5;
+            }
+            else if (_dropBounceRemaining > 0)
+            {
+                double b = Math.Sin((_dropBounceRemaining / 0.28) * Math.PI);
+                _scaleX *= 1.0 + b * 0.10;
+                _scaleY *= 1.0 - b * 0.09;
+                _bobY += b * 2.0;
+            }
+
+            double targetScale = _isHovered && !_isDragging ? 1.05 : 1.0;
             _hoverScale += (targetScale - _hoverScale) * 0.25;
 
-            _shadowScale = Math.Clamp(1.0 + (_bobY * 0.025), 0.78, 1.08);
-            _tailAngle = _isBusy ? Math.Sin(_phase * 1.7) * 15.0 : (_isSleeping ? 4.0 : Math.Sin(_phase * 0.8) * 6.0);
-            _finAngle = _isBusy ? Math.Sin(_phase * 1.7 + 0.8) * 14.0 : Math.Sin(_phase * 0.8) * 4.0;
+            double targetOpacity = (_useMoodEngine && _mood.IsDimmed && !_isHovered && !_isDragging) ? 0.72 : 1.0;
+            _renderOpacity += (targetOpacity - _renderOpacity) * 0.18;
+            if (Math.Abs(Opacity - _renderOpacity) > 0.005)
+                Opacity = _renderOpacity;
+
+            _shadowScale = _isDragging
+                ? 0.68
+                : Math.Clamp(1.0 + (_bobY * 0.025), 0.76, 1.08);
+            _tailAngle = working
+                ? Math.Sin(_phase * 1.8) * (13.0 + Math.Clamp(_workloadTier, 1, 3) * 2.0)
+                : (waitingConfirm ? Math.Sin(_phase * 1.4) * 10.0 : (_isSleeping ? 4.0 : Math.Sin(_phase * 0.8) * 6.0));
+            _finAngle = working
+                ? Math.Sin(_phase * 2.0 + 0.8) * (13.0 + Math.Clamp(_workloadTier, 1, 3) * 2.5)
+                : Math.Sin(_phase * 0.8) * 4.0;
 
             if (_externalFrames != null)
                 UpdateExternalSpriteFrame(dt);
@@ -310,7 +447,10 @@ namespace OrcaPet.Avalonia
             List<Bitmap> list;
             string state;
             if (_isBlinking && _externalFrames.Blink.Count > 0) { list = _externalFrames.Blink; state = "blink"; }
-            else if (_isBusy && _externalFrames.Busy.Count > 0) { list = _externalFrames.Busy; state = "busy"; }
+            else if (_activeMood == PetMoodKind.Error && _externalFrames.Error.Count > 0) { list = _externalFrames.Error; state = "error"; }
+            else if (_activeMood == PetMoodKind.WaitingConfirm && _externalFrames.Waiting.Count > 0) { list = _externalFrames.Waiting; state = "waiting"; }
+            else if (_activeMood == PetMoodKind.Completed && _externalFrames.Done.Count > 0) { list = _externalFrames.Done; state = "done"; }
+            else if (_activeMood == PetMoodKind.Working && _externalFrames.Busy.Count > 0) { list = _externalFrames.Busy; state = "busy"; }
             else if (_isSleeping && _externalFrames.Sleep.Count > 0) { list = _externalFrames.Sleep; state = "sleep"; }
             else if (_externalFrames.Idle.Count > 0) { list = _externalFrames.Idle; state = "idle"; }
             else if (_externalFrames.Busy.Count > 0) { list = _externalFrames.Busy; state = "busy"; }
@@ -328,7 +468,10 @@ namespace OrcaPet.Avalonia
             if (list.Count > 1)
             {
                 double fps = _skin != null && _skin.Fps > 0 ? _skin.Fps : 6;
-                double frameDuration = 1.0 / (_isBusy ? Math.Max(fps, 6) : Math.Min(fps, 6));
+                double effectiveFps = _activeMood == PetMoodKind.Working
+                    ? Math.Max(fps, 6 + Math.Clamp(_workloadTier, 1, 3))
+                    : (_activeMood == PetMoodKind.WaitingConfirm || _activeMood == PetMoodKind.Completed ? Math.Max(fps, 6) : Math.Min(fps, 6));
+                double frameDuration = 1.0 / effectiveFps;
                 _frameAccum += dt;
                 if (_frameAccum >= frameDuration)
                 {
@@ -353,7 +496,7 @@ namespace OrcaPet.Avalonia
             // 2. Body transform
             var bodyMatrix =
                 Matrix.CreateTranslation(-48, -56)
-                * Matrix.CreateScale(_hoverScale, _hoverScale)
+                * Matrix.CreateScale(_hoverScale * _scaleX, _hoverScale * _scaleY)
                 * Matrix.CreateRotation(_tiltDeg * Math.PI / 180.0)
                 * Matrix.CreateTranslation(48 + _swayX, 56 + _bobY);
 
@@ -401,10 +544,22 @@ namespace OrcaPet.Avalonia
                 ctx.DrawEllipse(OrcaBelly, null, new Point(56, 42), 8.5, 4.8);
             }
 
-            // Side flipper
-            using (ctx.PushTransform(Matrix.CreateTranslation(-48, -62) * Matrix.CreateRotation(_finAngle * Math.PI / 180.0) * Matrix.CreateTranslation(48, 62)))
+            // Side flipper (raised & waving when waiting for human confirmation!)
+            bool waitingConfirm = _activeMood == PetMoodKind.WaitingConfirm;
+            if (waitingConfirm)
             {
-                ctx.DrawEllipse(OrcaDark, OrcaOutline, new Point(53, 66), 9.5, 5.2);
+                double waveDeg = -64.0 + _raiseWave * 14.0;
+                using (ctx.PushTransform(Matrix.CreateTranslation(-56, -54) * Matrix.CreateRotation(waveDeg * Math.PI / 180.0) * Matrix.CreateTranslation(56, 46)))
+                {
+                    ctx.DrawEllipse(OrcaDark, OrcaOutline, new Point(62, 54), 10.5, 5.4);
+                }
+            }
+            else
+            {
+                using (ctx.PushTransform(Matrix.CreateTranslation(-48, -62) * Matrix.CreateRotation(_finAngle * Math.PI / 180.0) * Matrix.CreateTranslation(48, 62)))
+                {
+                    ctx.DrawEllipse(OrcaDark, OrcaOutline, new Point(53, 66), 9.5, 5.2);
+                }
             }
 
             // Cute rosy cheek
@@ -417,7 +572,26 @@ namespace OrcaPet.Avalonia
                 ctx.DrawLine(EyeClosedLightPen, new Point(25, 47), new Point(31, 47));
                 ctx.DrawLine(EyeClosedLightPen, new Point(39, 47), new Point(45, 47));
             }
-            else if (_isBusy)
+            else if (_activeMood == PetMoodKind.Error)
+            {
+                DrawChevronEye(ctx, CoralEyePen, 28, 46.5, facingRight: true);
+                DrawChevronEye(ctx, CoralEyePen, 42, 46.5, facingRight: false);
+            }
+            else if (_activeMood == PetMoodKind.Completed)
+            {
+                DrawHappyEye(ctx, EyeClosedLightPen, 28, 47);
+                DrawHappyEye(ctx, EyeClosedLightPen, 42, 47);
+            }
+            else if (waitingConfirm)
+            {
+                ctx.DrawEllipse(EyeWhite, null, new Point(28, 45.8), 3.8, 4.0);
+                ctx.DrawEllipse(EyeWhite, null, new Point(42, 45.8), 3.8, 4.0);
+                ctx.DrawEllipse(UiPalette.Amber, null, new Point(28, 45.4), 2.2, 2.2);
+                ctx.DrawEllipse(UiPalette.Amber, null, new Point(42, 45.4), 2.2, 2.2);
+                ctx.DrawEllipse(EyeWhite, null, new Point(27.2, 44.3), 1.1, 1.1);
+                ctx.DrawEllipse(EyeWhite, null, new Point(41.2, 44.3), 1.1, 1.1);
+            }
+            else if (_activeMood == PetMoodKind.Working)
             {
                 ctx.DrawEllipse(EyeWhite, null, new Point(28, 46), 3.6, 3.8);
                 ctx.DrawEllipse(EyeWhite, null, new Point(42, 46), 3.6, 3.8);
@@ -469,11 +643,32 @@ namespace OrcaPet.Avalonia
             ctx.DrawEllipse(OrcaBlush, null, new Point(63, 47), 4.0, 2.3);
             ctx.DrawEllipse(CatNose, null, new Point(48, 46), 2.5, 1.8);
 
-            // Paws (animated)
-            using (ctx.PushTransform(Matrix.CreateTranslation(-48, -72) * Matrix.CreateRotation(_finAngle * 0.4 * Math.PI / 180.0) * Matrix.CreateTranslation(48, 72)))
+            // Paws (raise right paw high when waiting for human confirmation; alternate tapping when working)
+            bool waitingConfirm = _activeMood == PetMoodKind.WaitingConfirm;
+            if (waitingConfirm)
             {
                 ctx.DrawEllipse(CatBelly, CatOutline, new Point(37, 74), 6.5, 4.5);
-                ctx.DrawEllipse(CatBelly, CatOutline, new Point(59, 74), 6.5, 4.5);
+                double waveDeg = -18.0 + _raiseWave * 16.0;
+                using (ctx.PushTransform(Matrix.CreateTranslation(-66, -54) * Matrix.CreateRotation(waveDeg * Math.PI / 180.0) * Matrix.CreateTranslation(66, 54)))
+                {
+                    ctx.DrawEllipse(CatOrange, CatOutline, new Point(68, 44), 5.2, 8.2);
+                    ctx.DrawEllipse(CatBelly, CatOutline, new Point(69, 36), 5.6, 4.8);
+                }
+            }
+            else if (_activeMood == PetMoodKind.Working)
+            {
+                double leftY = Math.Sin(_phase * 2.2) * 2.8;
+                double rightY = -leftY;
+                ctx.DrawEllipse(CatBelly, CatOutline, new Point(37, 73 + leftY), 6.5, 4.5);
+                ctx.DrawEllipse(CatBelly, CatOutline, new Point(59, 73 + rightY), 6.5, 4.5);
+            }
+            else
+            {
+                using (ctx.PushTransform(Matrix.CreateTranslation(-48, -72) * Matrix.CreateRotation(_finAngle * 0.4 * Math.PI / 180.0) * Matrix.CreateTranslation(48, 72)))
+                {
+                    ctx.DrawEllipse(CatBelly, CatOutline, new Point(37, 74), 6.5, 4.5);
+                    ctx.DrawEllipse(CatBelly, CatOutline, new Point(59, 74), 6.5, 4.5);
+                }
             }
 
             // Eyes
@@ -482,7 +677,24 @@ namespace OrcaPet.Avalonia
                 ctx.DrawLine(EyeClosedPen, new Point(35, 41), new Point(42, 41));
                 ctx.DrawLine(EyeClosedPen, new Point(54, 41), new Point(61, 41));
             }
-            else if (_isBusy)
+            else if (_activeMood == PetMoodKind.Error)
+            {
+                DrawChevronEye(ctx, EyeClosedPen, 38.5, 41, facingRight: true);
+                DrawChevronEye(ctx, EyeClosedPen, 57.5, 41, facingRight: false);
+            }
+            else if (_activeMood == PetMoodKind.Completed)
+            {
+                DrawHappyEye(ctx, EyeClosedPen, 38.5, 41.5);
+                DrawHappyEye(ctx, EyeClosedPen, 57.5, 41.5);
+            }
+            else if (waitingConfirm)
+            {
+                ctx.DrawEllipse(EyeDark, null, new Point(38.5, 40.3), 3.8, 4.0);
+                ctx.DrawEllipse(EyeDark, null, new Point(57.5, 40.3), 3.8, 4.0);
+                ctx.DrawEllipse(UiPalette.Amber, null, new Point(37.5, 39.0), 1.6, 1.6);
+                ctx.DrawEllipse(UiPalette.Amber, null, new Point(56.5, 39.0), 1.6, 1.6);
+            }
+            else if (_activeMood == PetMoodKind.Working)
             {
                 ctx.DrawEllipse(EyeDark, null, new Point(38.5, 40.5), 3.6, 3.8);
                 ctx.DrawEllipse(EyeDark, null, new Point(57.5, 40.5), 3.6, 3.8);
@@ -503,9 +715,14 @@ namespace OrcaPet.Avalonia
             // Outer aura glow
             ctx.DrawEllipse(WispGlow, null, new Point(48, 48), 31, 29);
 
+            bool waitingConfirm = _activeMood == PetMoodKind.WaitingConfirm;
+            IBrush antennaBrush = _activeMood == PetMoodKind.Error
+                ? UiPalette.Coral
+                : (waitingConfirm ? UiPalette.Amber : (_activeMood == PetMoodKind.Working ? UiPalette.Teal : UiPalette.Sky));
+
             // Antenna
             ctx.DrawLine(WispAntennaPen, new Point(48, 24), new Point(48, 15));
-            ctx.DrawEllipse(_isBusy ? UiPalette.Teal : UiPalette.Sky, null, new Point(48, 13.5), 3.8, 3.8);
+            ctx.DrawEllipse(antennaBrush, null, new Point(48, 13.5), waitingConfirm ? 4.4 : 3.8, waitingConfirm ? 4.4 : 3.8);
 
             // Floating cloud-bot body
             ctx.DrawEllipse(WispBody, WispOutline, new Point(48, 48), 24, 22);
@@ -513,11 +730,28 @@ namespace OrcaPet.Avalonia
             ctx.DrawEllipse(WispBody, WispOutline, new Point(64, 60), 9, 8);
             ctx.DrawEllipse(WispBody, WispOutline, new Point(48, 65), 13, 9);
 
-            // Side floating hands
-            using (ctx.PushTransform(Matrix.CreateTranslation(-48, -54) * Matrix.CreateRotation(_finAngle * 0.5 * Math.PI / 180.0) * Matrix.CreateTranslation(48, 54)))
+            // Side floating hands (raise right hand high when waiting for human confirmation!)
+            if (waitingConfirm)
             {
-                ctx.DrawEllipse(WispBody, WispOutline, new Point(19, 51), 5, 4);
-                ctx.DrawEllipse(WispBody, WispOutline, new Point(77, 51), 5, 4);
+                ctx.DrawEllipse(WispBody, WispOutline, new Point(19, 53), 5, 4);
+                double handX = 75 + _raiseWave * 3.5;
+                double handY = 25 - Math.Abs(_raiseWave) * 2.5;
+                ctx.DrawEllipse(WispBody, WispOutline, new Point(handX, handY), 5.4, 4.4);
+            }
+            else if (_activeMood == PetMoodKind.Working)
+            {
+                double leftY = Math.Sin(_phase * 2.2) * 3.5;
+                double rightY = -leftY;
+                ctx.DrawEllipse(WispBody, WispOutline, new Point(19, 51 + leftY), 5, 4);
+                ctx.DrawEllipse(WispBody, WispOutline, new Point(77, 51 + rightY), 5, 4);
+            }
+            else
+            {
+                using (ctx.PushTransform(Matrix.CreateTranslation(-48, -54) * Matrix.CreateRotation(_finAngle * 0.5 * Math.PI / 180.0) * Matrix.CreateTranslation(48, 54)))
+                {
+                    ctx.DrawEllipse(WispBody, WispOutline, new Point(19, 51), 5, 4);
+                    ctx.DrawEllipse(WispBody, WispOutline, new Point(77, 51), 5, 4);
+                }
             }
 
             // Dark visor screen
@@ -529,7 +763,24 @@ namespace OrcaPet.Avalonia
                 ctx.DrawLine(CyanClosedPen, new Point(36, 45), new Point(43, 45));
                 ctx.DrawLine(CyanClosedPen, new Point(53, 45), new Point(60, 45));
             }
-            else if (_isBusy)
+            else if (_activeMood == PetMoodKind.Error)
+            {
+                DrawChevronEye(ctx, CoralEyePen, 40, 45, facingRight: true);
+                DrawChevronEye(ctx, CoralEyePen, 56, 45, facingRight: false);
+            }
+            else if (_activeMood == PetMoodKind.Completed)
+            {
+                DrawHappyEye(ctx, CyanClosedPen, 40, 45.5);
+                DrawHappyEye(ctx, CyanClosedPen, 56, 45.5);
+            }
+            else if (waitingConfirm)
+            {
+                ctx.DrawEllipse(UiPalette.Amber, null, new Point(40, 44.8), 3.8, 4.2);
+                ctx.DrawEllipse(UiPalette.Amber, null, new Point(56, 44.8), 3.8, 4.2);
+                ctx.DrawEllipse(EyeWhite, null, new Point(39, 43.4), 1.3, 1.3);
+                ctx.DrawEllipse(EyeWhite, null, new Point(55, 43.4), 1.3, 1.3);
+            }
+            else if (_activeMood == PetMoodKind.Working)
             {
                 ctx.DrawRectangle(UiPalette.Teal, null, new Rect(36, 41.5, 7, 7), 2, 2);
                 ctx.DrawRectangle(UiPalette.Teal, null, new Rect(53, 41.5, 7, 7), 2, 2);
@@ -547,8 +798,10 @@ namespace OrcaPet.Avalonia
 
         private void DrawOverlays(DrawingContext ctx)
         {
-            bool celebrating = _celebrateRemaining > 0;
-            bool shakingError = _errorShakeRemaining > 0;
+            bool celebrating = _activeMood == PetMoodKind.Completed;
+            bool shakingError = _activeMood == PetMoodKind.Error;
+            bool waitingConfirm = _activeMood == PetMoodKind.WaitingConfirm;
+            bool working = _activeMood == PetMoodKind.Working;
 
             if (_isSleeping)
             {
@@ -558,17 +811,28 @@ namespace OrcaPet.Avalonia
                 DrawText(ctx, "Z", 13, UiPalette.LightText, new Point(76, 6 + zOff2), FontWeight.Bold);
             }
 
-            if (_isBusy && !celebrating && !shakingError)
+            if (working)
             {
-                double spY = Math.Sin(_phase * 1.6) * 2.5;
-                DrawText(ctx, "✦", 12, UiPalette.Teal, new Point(76, 10 + spY), FontWeight.Bold);
+                int tier = Math.Clamp(_workloadTier, 1, 3);
+                double spY1 = Math.Sin(_phase * 1.6) * 2.5;
+                DrawText(ctx, "✦", 12, UiPalette.Teal, new Point(76, 10 + spY1), FontWeight.Bold);
+                if (tier >= 2)
+                {
+                    double spY2 = Math.Cos(_phase * 1.9) * 2.5;
+                    DrawText(ctx, "✦", 10, UiPalette.Sky, new Point(12, 14 + spY2), FontWeight.Bold);
+                }
+                if (tier >= 3)
+                {
+                    double spY3 = Math.Sin(_phase * 2.3 + 1.1) * 2.8;
+                    DrawText(ctx, "⚡", 10, UiPalette.YellowSoft, new Point(44, 2 + spY3), FontWeight.Bold);
+                }
             }
 
-            if (_hasNeedsYou && !celebrating && !shakingError)
+            if (waitingConfirm)
             {
-                double qY = Math.Sin(_phase * 1.8) * 2.5;
-                ctx.DrawEllipse(UiPalette.Amber, QuestionOutlinePen, new Point(77, 16 + qY), 9.5, 9.5);
-                DrawText(ctx, "?", 12, UiPalette.DarkInk, new Point(73.5, 8.5 + qY), FontWeight.ExtraBold);
+                double qY = Math.Sin(_phase * 1.8) * 2.6;
+                ctx.DrawEllipse(UiPalette.Amber, QuestionOutlinePen, new Point(77, 15 + qY), 9.8, 9.8);
+                DrawText(ctx, "?", 12.5, UiPalette.DarkInk, new Point(73.5, 7.5 + qY), FontWeight.ExtraBold);
             }
             else if (_unreadOnlyCount > 0 && !celebrating && !shakingError)
             {
@@ -591,6 +855,19 @@ namespace OrcaPet.Avalonia
                 double starY = -Math.Abs(Math.Sin(_phase * 1.4)) * 5.0;
                 DrawText(ctx, "✦ ★ ✦", 11, UiPalette.YellowSoft, new Point(26, 4 + starY), FontWeight.Bold);
             }
+        }
+
+        private static void DrawHappyEye(DrawingContext ctx, Pen pen, double cx, double cy)
+        {
+            ctx.DrawLine(pen, new Point(cx - 3.2, cy + 1.0), new Point(cx, cy - 2.0));
+            ctx.DrawLine(pen, new Point(cx, cy - 2.0), new Point(cx + 3.2, cy + 1.0));
+        }
+
+        private static void DrawChevronEye(DrawingContext ctx, Pen pen, double cx, double cy, bool facingRight)
+        {
+            double dir = facingRight ? 1.0 : -1.0;
+            ctx.DrawLine(pen, new Point(cx - 2.6 * dir, cy - 2.2), new Point(cx + 2.2 * dir, cy));
+            ctx.DrawLine(pen, new Point(cx + 2.2 * dir, cy), new Point(cx - 2.6 * dir, cy + 2.2));
         }
 
         private static void DrawText(DrawingContext ctx, string text, double size, IBrush brush, Point origin, FontWeight weight)
