@@ -131,11 +131,16 @@
   }
 
   function render(state) {
+    const runtimeInstall = state.runtimeInstall || {};
+    const isDownloadingRuntime = runtimeInstall.status === 'downloading' || runtimeInstall.status === 'extracting';
     const proc = state.process || {};
     const dot = $('procDot');
     if (proc.running) {
       dot.className = 'dot on';
       $('procText').textContent = `运行中 · PID ${proc.pid} · 工作集 ${Number(proc.memoryMb || 0).toFixed(1)} MB`;
+    } else if (isDownloadingRuntime) {
+      dot.className = 'dot';
+      $('procText').textContent = runtimeInstall.message || '正在自动下载安装宠物运行时…';
     } else {
       dot.className = state.crashCircuitOpen ? 'dot warn' : 'dot';
       const reason = proc.reason ? `（${proc.reason}）` : '';
@@ -155,14 +160,24 @@
 
     const crashBox = $('crashBox');
     clearChildren(crashBox);
-    if (!isRootResolved) {
+    if (isDownloadingRuntime) {
+      crashBox.style.display = 'block';
+      crashBox.appendChild(el('div', null, runtimeInstall.message || '正在自动下载并安装官方宠物运行时，请稍候…'));
+    } else if (!isRootResolved && runtimeInstall.status === 'error' && runtimeInstall.error) {
+      crashBox.style.display = 'block';
+      crashBox.appendChild(el(
+        'div',
+        null,
+        `自动下载官方宠物运行时失败：${runtimeInstall.error}。可再次点「启动」重试，或在插件设置中配置自定义下载地址 / 在下方手动填写目录。`,
+      ));
+    } else if (!isRootResolved) {
       crashBox.style.display = 'block';
       crashBox.appendChild(el(
         'div',
         null,
         paths.petRootSource === 'multiple-candidates'
           ? '检测到多个运行中的宠物实例，请在下方「路径与同步」选择目标目录。'
-          : '尚未定位宠物安装目录：请在下方「路径与同步」填写含 bin\\OrcaPet.exe 的目录并点「一键对齐」，或手动启动宠物后点「刷新」。',
+          : '尚未检测到本地宠物程序：直接点击上方「启动」将自动下载官方运行时，或在下方「路径与同步」手动填写已有目录。',
       ));
     } else if (state.statePathMismatch) {
       crashBox.style.display = 'block';
@@ -201,6 +216,7 @@
     if (isRootResolved) {
       const sourceLabels = {
         setting: '手动配置',
+        'managed-runtime': '自动安装的官方运行时',
         'running-process-avalonia': '自动发现（优先 Avalonia）',
         'running-process': '自动发现运行中进程',
         'cached-root': '上次已对齐目录',
@@ -447,11 +463,13 @@
 
   $('btnRefresh').addEventListener('click', () => loadState(false, true));
   $('btnStart').addEventListener('click', async () => {
-    showNotice('正在启动宠物…');
+    showNotice(lastPetRoot ? '正在启动宠物…' : '正在准备宠物运行时并启动（首次将自动下载）…');
     try {
       const res = await rpc('pet.control', { action: 'start' });
       if (res && res.started) {
         showNotice(res.alreadyRunning ? `宠物已在运行（PID ${res.pid || '?'}）` : '已发送启动指令');
+      } else if (res && res.reason === 'runtime_download_failed') {
+        showNotice(`自动下载运行时失败：${res.error || '请检查网络或配置自定义下载地址'}`);
       } else if (res && res.reason === 'exe_missing') {
         showNotice('未找到 OrcaPet.exe，请先在「路径与同步」填写目录并点「一键对齐」');
       } else {
@@ -468,6 +486,8 @@
       const res = await rpc('pet.control', { action: 'restart' });
       if (res && res.started) {
         showNotice('正在重启宠物');
+      } else if (res && res.reason === 'runtime_download_failed') {
+        showNotice(`自动下载运行时失败：${res.error || '请检查网络或配置自定义下载地址'}`);
       } else if (res && res.reason === 'exe_missing') {
         showNotice('未找到 OrcaPet.exe，请先在「路径与同步」填写目录并点「一键对齐」');
       } else {

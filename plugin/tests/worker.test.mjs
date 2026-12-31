@@ -21,6 +21,9 @@ after(() => {
 });
 
 import activate, {
+  readPluginVersion,
+  getDefaultRuntimeDir,
+  getRuntimeDownloadUrl,
   normalizePetRoot,
   isValidPetRoot,
   isAvaloniaPetRoot,
@@ -152,11 +155,12 @@ test('1. activate() is non-blocking and pet.getState returns immediately from ca
   }
 });
 
-test('2. path resolution priority: install-provenance > sibling-repo > cached-root, and .json provenance', () => {
+test('2. path resolution priority: install-provenance > sibling-repo > managed-runtime > cached-root, and .json provenance', () => {
   const tmp = makeTempDir();
   try {
     const provRoot = createFakePetRoot(path.join(tmp, 'prov-avalonia'), { avalonia: true });
     const siblingRoot = createFakePetRoot(path.join(tmp, 'sibling-avalonia'), { avalonia: true });
+    const managedRoot = createFakePetRoot(path.join(tmp, 'managed-avalonia'), { avalonia: true });
     const cachedRoot = createFakePetRoot(path.join(tmp, 'cached-avalonia'), { avalonia: true });
     const wpfRoot = createFakePetRoot(path.join(tmp, 'wpf-only'), { avalonia: false });
 
@@ -167,28 +171,41 @@ test('2. path resolution priority: install-provenance > sibling-repo > cached-ro
     assert.equal(isValidPetRoot(wpfRoot), true);
     assert.equal(isAvaloniaPetRoot(wpfRoot), false);
 
-    // install-provenance beats cached-root and sibling-repo
+    // install-provenance beats sibling-repo, managed-runtime, and cached-root
     const picked1 = pickStaticFallbackPetRoot({
       provenanceRoot: provRoot,
       siblingRoot,
+      managedRoot,
       cachedRoot,
     });
     assert.equal(picked1.root, provRoot);
     assert.equal(picked1.source, 'install-provenance');
 
-    // sibling-repo beats cached-root when provenance is absent
+    // sibling-repo beats managed-runtime and cached-root when provenance is absent
     const picked2 = pickStaticFallbackPetRoot({
       provenanceRoot: '',
       siblingRoot,
+      managedRoot,
       cachedRoot,
     });
     assert.equal(picked2.root, siblingRoot);
     assert.equal(picked2.source, 'sibling-repo');
 
+    // managed-runtime beats cached-root when provenance and sibling-repo are absent
+    const pickedManaged = pickStaticFallbackPetRoot({
+      provenanceRoot: '',
+      siblingRoot: '',
+      managedRoot,
+      cachedRoot,
+    });
+    assert.equal(pickedManaged.root, managedRoot);
+    assert.equal(pickedManaged.source, 'managed-runtime');
+
     // Avalonia cached-root beats non-Avalonia provenance
     const picked3 = pickStaticFallbackPetRoot({
       provenanceRoot: wpfRoot,
       siblingRoot: '',
+      managedRoot: '',
       cachedRoot,
     });
     assert.equal(picked3.root, cachedRoot);
@@ -1006,4 +1023,225 @@ test('17. empty bot list clears the cache and avoids vanished-bot/global queries
   // A failed list result keeps the previous cache so transient CLI failures do not erase it.
   const kept = updateBotListCache(['OldBot'], 100, null, now);
   assert.deepEqual(kept, { names: ['OldBot'], syncAt: 100 });
+});
+
+test('18. first start auto-downloads and installs official runtime when petRoot is empty, then launches without mutating user settings', async () => {
+  const tmp = makeTempDir();
+  try {
+    const fakePluginDir = path.join(tmp, 'installed-plugin');
+    fs.mkdirSync(fakePluginDir, { recursive: true });
+    fs.writeFileSync(path.join(fakePluginDir, 'orca-plugin.json'), JSON.stringify({ version: '1.0.11' }), 'utf8');
+    const managedRuntimeDir = getDefaultRuntimeDir('1.0.11', path.join(tmp, 'LocalAppData'));
+    const fetchedUrls = [];
+    const spawned = [];
+
+    assert.equal(readPluginVersion(fakePluginDir), '1.0.11');
+    assert.equal(
+      getRuntimeDownloadUrl('1.0.11'),
+      'https://github.com/dashing9527/orca-pet/releases/download/v1.0.11/orca-pet-runtime-1.0.11.zip',
+    );
+
+    const { orca, handlers, getSettingsSetCalls } = createMockOrca({ petRoot: '' });
+    const handle = await activate(orca, {
+      pluginRoot: fakePluginDir,
+      defaultRuntimeDir: managedRuntimeDir,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      fetch: async (url) => {
+        fetchedUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          async arrayBuffer() {
+            return Buffer.alloc(2048, 0x50);
+          },
+        };
+      },
+      extractZip: async (_zipPath, destDir) => {
+        createFakePetRoot(destDir, { avalonia: true });
+      },
+      spawn: (exe, args, opts) => {
+        spawned.push({ exe, args, cwd: opts && opts.cwd });
+        return createFakeChild(7100);
+      },
+    });
+
+    try {
+      const startRes = await handlers.get('pet.control')({ action: 'start' });
+      assert.equal(startRes.started, true);
+      assert.deepEqual(fetchedUrls, [
+        'https://github.com/dashing9527/orca-pet/releases/download/v1.0.11/orca-pet-runtime-1.0.11.zip',
+      ]);
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].exe, path.join(managedRuntimeDir, 'bin', 'OrcaPet.exe'));
+      assert.equal(spawned[0].cwd, path.join(managedRuntimeDir, 'bin'));
+
+      const state = await handlers.get('pet.getState')({ refresh: true });
+      assert.equal(state.paths.petRootResolved, true);
+      assert.equal(state.paths.petRoot, managedRuntimeDir);
+      assert.equal(state.paths.petRootSource, 'managed-runtime');
+      assert.equal(state.runtimeInstall.status, 'ready');
+      assert.equal(getSettingsSetCalls(), 0);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('19. runtimeDownloadUrl setting overrides default URL and download failure surfaces runtime_download_failed', async () => {
+  const tmp = makeTempDir();
+  try {
+    const fakePluginDir = path.join(tmp, 'installed-plugin');
+    fs.mkdirSync(fakePluginDir, { recursive: true });
+    fs.writeFileSync(path.join(fakePluginDir, 'orca-plugin.json'), JSON.stringify({ version: '1.0.11' }), 'utf8');
+    const managedRuntimeDir = path.join(tmp, 'LocalAppData', 'OrcaPet', 'runtime-1.0.11');
+    const customUrl = 'https://mirror.example.com/orca-pet-runtime-1.0.11.zip';
+    const fetchedUrls = [];
+
+    assert.equal(getRuntimeDownloadUrl('1.0.11', customUrl), customUrl);
+    assert.throws(() => getRuntimeDownloadUrl('1.0.11', 'file:///C:/evil.zip'));
+
+    const { orca, handlers } = createMockOrca({
+      petRoot: '',
+      runtimeDownloadUrl: customUrl,
+    });
+    const handle = await activate(orca, {
+      pluginRoot: fakePluginDir,
+      defaultRuntimeDir: managedRuntimeDir,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      fetch: async (url) => {
+        fetchedUrls.push(url);
+        return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+      },
+      curlDownload: async () => {
+        throw new Error('curl 下载失败：404 Not Found');
+      },
+      spawn: () => createFakeChild(7200),
+    });
+
+    try {
+      const startRes = await handlers.get('pet.control')({ action: 'start' });
+      assert.equal(startRes.started, false);
+      assert.equal(startRes.reason, 'runtime_download_failed');
+      assert.ok(startRes.error.includes('404'));
+      assert.deepEqual(fetchedUrls, [customUrl]);
+
+      const state = await handlers.get('pet.getState')({});
+      assert.equal(state.runtimeInstall.status, 'error');
+      assert.ok(state.runtimeInstall.error.includes('404'));
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('20. explicit valid user petRoot setting is preserved and never triggers runtime download', async () => {
+  const tmp = makeTempDir();
+  try {
+    const fakePluginDir = path.join(tmp, 'installed-plugin');
+    fs.mkdirSync(fakePluginDir, { recursive: true });
+    fs.writeFileSync(path.join(fakePluginDir, 'orca-plugin.json'), JSON.stringify({ version: '1.0.11' }), 'utf8');
+    const userConfiguredRoot = createFakePetRoot(path.join(tmp, 'user-custom-pet'), { avalonia: true });
+    const managedRuntimeDir = path.join(tmp, 'LocalAppData', 'OrcaPet', 'runtime-1.0.11');
+    let fetchCalls = 0;
+
+    const { orca, handlers, getSettingsSetCalls } = createMockOrca({ petRoot: userConfiguredRoot });
+    const handle = await activate(orca, {
+      pluginRoot: fakePluginDir,
+      defaultRuntimeDir: managedRuntimeDir,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      fetch: async () => {
+        fetchCalls += 1;
+        throw new Error('should not download');
+      },
+      spawn: () => createFakeChild(7300),
+    });
+
+    try {
+      const startRes = await handlers.get('pet.control')({ action: 'start' });
+      assert.equal(startRes.started, true);
+      assert.equal(fetchCalls, 0);
+      const state = await handlers.get('pet.getState')({ refresh: true });
+      assert.equal(state.paths.petRoot, userConfiguredRoot);
+      assert.equal(state.paths.petRootSource, 'setting');
+      assert.equal(getSettingsSetCalls(), 0);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('21. fetch timeout/error falls back to curl.exe download, validates zip and exe, and launches', async () => {
+  const tmp = makeTempDir();
+  try {
+    const fakePluginDir = path.join(tmp, 'installed-plugin');
+    fs.mkdirSync(fakePluginDir, { recursive: true });
+    fs.writeFileSync(path.join(fakePluginDir, 'orca-plugin.json'), JSON.stringify({ version: '1.0.11' }), 'utf8');
+    const managedRuntimeDir = path.join(tmp, 'LocalAppData', 'OrcaPet', 'runtime-1.0.11');
+    const curlCalls = [];
+    const spawned = [];
+
+    const { orca, handlers, getSettingsSetCalls } = createMockOrca({ petRoot: '' });
+    const handle = await activate(orca, {
+      pluginRoot: fakePluginDir,
+      defaultRuntimeDir: managedRuntimeDir,
+      watchdogIntervalMs: 60000,
+      discoverRunningPetCandidates: async () => [],
+      queryPetProcessInfo: async () => ({ running: false, pid: null, memoryMb: 0 }),
+      killPetProcess: async () => {},
+      fetch: async () => {
+        const err = new Error('Connect Timeout Error');
+        err.name = 'AbortError';
+        throw err;
+      },
+      curlDownload: async (url, outPath) => {
+        curlCalls.push({ url, outPath });
+        fs.writeFileSync(outPath, Buffer.alloc(2048, 0x50));
+      },
+      extractZip: async (_zipPath, destDir) => {
+        createFakePetRoot(destDir, { avalonia: true });
+      },
+      spawn: (exe, args, opts) => {
+        spawned.push({ exe, args, cwd: opts && opts.cwd });
+        return createFakeChild(7400);
+      },
+    });
+
+    try {
+      const startRes = await handlers.get('pet.control')({ action: 'start' });
+      assert.equal(startRes.started, true);
+      assert.equal(curlCalls.length, 1);
+      assert.equal(
+        curlCalls[0].url,
+        'https://github.com/dashing9527/orca-pet/releases/download/v1.0.11/orca-pet-runtime-1.0.11.zip',
+      );
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].exe, path.join(managedRuntimeDir, 'bin', 'OrcaPet.exe'));
+
+      const state = await handlers.get('pet.getState')({ refresh: true });
+      assert.equal(state.paths.petRootResolved, true);
+      assert.equal(state.paths.petRoot, managedRuntimeDir);
+      assert.equal(state.paths.petRootSource, 'managed-runtime');
+      assert.equal(state.runtimeInstall.status, 'ready');
+      assert.equal(getSettingsSetCalls(), 0);
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "pet-state-bridge",
   "name": "Pet State Bridge",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "license": "MIT",
   "description": "事件驱动同步 Orca 状态到桌面宠物，支持随 Orca 自启与异常自愈，并提供侧栏配置面板。",
   "cover": {
@@ -80,7 +80,7 @@
       {
         "key": "petRoot",
         "title": "宠物安装目录（根目录）",
-        "description": "Orca Pet 安装根目录（包含 bin/OrcaPet.exe）；留空时自动发现运行中的 OrcaPet.exe 所在目录。state.json、orca-pet.cfg、skins、logs 一律以此为根。",
+        "description": "Orca Pet 安装根目录（包含 bin/OrcaPet.exe）；留空时优先发现本地运行时或运行中的 OrcaPet.exe，缺失时首次启动将自动下载官方运行时。state.json、orca-pet.cfg、skins、logs 一律以此为根。",
         "type": "string",
         "default": ""
       },
@@ -88,6 +88,13 @@
         "key": "stateFilePath",
         "title": "状态 JSON 文件路径",
         "description": "Orca Pet 监听的状态文件路径；留空自动推导为宠物安装目录下的 state.json。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "runtimeDownloadUrl",
+        "title": "宠物运行时下载地址（可选）",
+        "description": "留空时默认从官方 GitHub Release 下载对应版本的 orca-pet-runtime-<版本>.zip；可填写自定义镜像或内网 zip 地址。",
         "type": "string",
         "default": ""
       },

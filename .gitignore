@@ -1,6 +1,7 @@
 # Build outputs & runtime artifacts (ship compiled binaries via GitHub Releases)
 bin/
 obj/
+dist/
 logs/
 TestResults/
 
@@ -9,6 +10,7 @@ state.json
 daily-stats.json
 orca-pet.cfg
 dismissed-failures.json
+user-exit.flag
 *.tmp.*
 local.overrides.json
 skins/local.overrides.json

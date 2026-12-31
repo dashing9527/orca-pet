@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFile } from 'node:child_process';
@@ -795,14 +796,99 @@ function discoverInstallProvenancePetRoot(pluginRoot = PLUGIN_ROOT) {
   return valid.find((c) => isAvaloniaPetRoot(c)) || valid[0] || '';
 }
 
+const RUNTIME_RELEASE_REPO = 'dashing9527/orca-pet';
+const RUNTIME_DOWNLOAD_TIMEOUT_MS = 120000;
+
+function readPluginVersion(pluginRoot = PLUGIN_ROOT) {
+  try {
+    const manifestPath = path.join(pluginRoot, 'orca-plugin.json');
+    if (fs.existsSync(manifestPath)) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (parsed && typeof parsed.version === 'string' && /^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/.test(parsed.version.trim())) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {
+    // fallback
+  }
+  return '1.0.11';
+}
+
+function getDefaultRuntimeDir(version, localAppData = process.env.LOCALAPPDATA) {
+  const safeVer = String(version || '1.0.11').replace(/[^A-Za-z0-9._-]/g, '');
+  const base = (typeof localAppData === 'string' && localAppData.trim())
+    ? localAppData.trim()
+    : (process.env.APPDATA || path.join(os.homedir(), '.orca-pet'));
+  return path.join(base, 'OrcaPet', `runtime-${safeVer}`);
+}
+
+function getRuntimeDownloadUrl(version, overrideUrl = '') {
+  const custom = typeof overrideUrl === 'string' ? overrideUrl.trim() : '';
+  if (custom) {
+    let parsed;
+    try {
+      parsed = new URL(custom);
+    } catch {
+      throw new Error(`无效的运行时下载地址：${custom}`);
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error(`运行时下载地址仅支持 http/https：${custom}`);
+    }
+    return parsed.toString();
+  }
+  const safeVer = String(version || '1.0.11').replace(/[^A-Za-z0-9._-]/g, '');
+  return `https://github.com/${RUNTIME_RELEASE_REPO}/releases/download/v${safeVer}/orca-pet-runtime-${safeVer}.zip`;
+}
+
+function downloadWithCurlSilent(url, outPath) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'curl.exe',
+      ['-fL', '--retry', '2', '--connect-timeout', '15', '--max-time', '120', '-o', outPath, url],
+      { windowsHide: true, timeout: RUNTIME_DOWNLOAD_TIMEOUT_MS + 10000 },
+      (err, _stdout, stderr) => {
+        if (err) {
+          const detail = (stderr && stderr.trim()) || err.message || String(err);
+          return reject(new Error(`curl 下载失败：${detail}`));
+        }
+        resolve();
+      },
+    );
+  });
+}
+
+function extractZipSilent(zipPath, destDir) {
+  return new Promise((resolve, reject) => {
+    const safeZip = path.resolve(zipPath).replace(/'/g, "''");
+    const safeDest = path.resolve(destDir).replace(/'/g, "''");
+    const script = `Expand-Archive -LiteralPath '${safeZip}' -DestinationPath '${safeDest}' -Force`;
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      { windowsHide: true, timeout: RUNTIME_DOWNLOAD_TIMEOUT_MS },
+      (err, _stdout, stderr) => {
+        if (err) {
+          const detail = (stderr && stderr.trim()) || err.message || String(err);
+          return reject(new Error(`解压失败：${detail}`));
+        }
+        resolve();
+      },
+    );
+  });
+}
+
 function pickStaticFallbackPetRoot(opts = {}) {
   const provenanceRoot = opts.provenanceRoot !== undefined ? opts.provenanceRoot : discoverInstallProvenancePetRoot();
   const siblingRoot = opts.siblingRoot !== undefined ? opts.siblingRoot : normalizePetRoot(DEFAULT_PROJECT_ROOT);
+  const managedRoot = opts.managedRoot !== undefined
+    ? opts.managedRoot
+    : normalizePetRoot(getDefaultRuntimeDir(readPluginVersion()));
   const cachedRoot = opts.cachedRoot !== undefined ? opts.cachedRoot : loadCachedPetRoot();
-  // Priority: install-provenance > sibling-repo > cached-root (avoid stale cache locking old directory)
+  // Priority: install-provenance > sibling-repo > managed-runtime > cached-root
   const rawList = [
     { root: normalizePetRoot(provenanceRoot), source: 'install-provenance' },
     { root: normalizePetRoot(siblingRoot), source: 'sibling-repo' },
+    { root: normalizePetRoot(managedRoot), source: 'managed-runtime' },
     { root: normalizePetRoot(cachedRoot), source: 'cached-root' },
   ];
   const valid = [];
@@ -965,6 +1051,18 @@ function findLatestCrashLog(logsDir) {
 }
 
 export default async function activate(orca, testHooks = null) {
+  const pluginRoot = (testHooks && typeof testHooks.pluginRoot === 'string' && testHooks.pluginRoot.trim())
+    ? path.resolve(testHooks.pluginRoot)
+    : PLUGIN_ROOT;
+  const pluginVersion = (testHooks && typeof testHooks.pluginVersion === 'string' && testHooks.pluginVersion.trim())
+    ? testHooks.pluginVersion.trim()
+    : readPluginVersion(pluginRoot);
+  const managedRuntimeDir = (testHooks && typeof testHooks.defaultRuntimeDir === 'string' && testHooks.defaultRuntimeDir.trim())
+    ? path.resolve(testHooks.defaultRuntimeDir)
+    : getDefaultRuntimeDir(pluginVersion);
+  const fetchFn = (testHooks && typeof testHooks.fetch === 'function') ? testHooks.fetch : globalThis.fetch;
+  const curlDownloadFn = (testHooks && typeof testHooks.curlDownload === 'function') ? testHooks.curlDownload : downloadWithCurlSilent;
+  const extractZipFn = (testHooks && typeof testHooks.extractZip === 'function') ? testHooks.extractZip : extractZipSilent;
   const spawnFn = (testHooks && typeof testHooks.spawn === 'function') ? testHooks.spawn : spawn;
   const queryProcFn = (testHooks && typeof testHooks.queryPetProcessInfo === 'function') ? testHooks.queryPetProcessInfo : queryPetProcessInfo;
   const killProcFn = (testHooks && typeof testHooks.killPetProcess === 'function') ? testHooks.killPetProcess : killPetProcess;
@@ -977,10 +1075,20 @@ export default async function activate(orca, testHooks = null) {
   const ignoreDisableAutostartEnv = Boolean(testHooks && testHooks.ignoreDisableAutostartEnv);
 
   let configuredPetRoot = '';
+  let configuredRuntimeDownloadUrl = '';
   let resolvedPetRoot = '';
   let petRootSource = 'unresolved';
   /** @type {Array<{ root: string; exePath: string; pid: number | null; isAvalonia: boolean }>} */
   let discoveredCandidates = [];
+  let runtimeInstallInFlight = null;
+  let runtimeInstallState = {
+    status: 'idle',
+    message: '',
+    error: '',
+    targetDir: managedRuntimeDir,
+    url: '',
+    updatedAt: 0,
+  };
   let configuredStateFilePath = '';
   let stateFilePath = '';
   /** @type {string[]} */
@@ -1469,6 +1577,160 @@ export default async function activate(orca, testHooks = null) {
     scheduleUnexpectedExitRecovery('watchdog-missing', 0);
   }
 
+  function setRuntimeInstallState(patch) {
+    runtimeInstallState = {
+      ...runtimeInstallState,
+      ...patch,
+      targetDir: managedRuntimeDir,
+      updatedAt: Date.now(),
+    };
+  }
+
+  function findExtractedPetRoot(stageDir) {
+    if (isValidPetRoot(stageDir)) return stageDir;
+    try {
+      const entries = fs.readdirSync(stageDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+      if (entries.length === 1) {
+        const nested = path.join(stageDir, entries[0].name);
+        if (isValidPetRoot(nested)) return nested;
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
+  async function ensureManagedRuntime(reason = 'start') {
+    if (disposed) return { ok: false, error: 'disposed' };
+    if (isValidPetRoot(managedRuntimeDir) && isAvaloniaPetRoot(managedRuntimeDir)) {
+      setRuntimeInstallState({ status: 'ready', message: '官方宠物运行时已就绪', error: '' });
+      return { ok: true, petRoot: managedRuntimeDir, alreadyInstalled: true };
+    }
+    if (runtimeInstallInFlight) return runtimeInstallInFlight;
+
+    runtimeInstallInFlight = (async () => {
+      let tmpZip = '';
+      let stageDir = '';
+      let url = '';
+      try {
+        url = getRuntimeDownloadUrl(pluginVersion, configuredRuntimeDownloadUrl);
+        setRuntimeInstallState({
+          status: 'downloading',
+          message: `正在下载官方宠物运行时 v${pluginVersion}…`,
+          error: '',
+          url,
+        });
+        orca.log(`[pet-state-bridge] downloading pet runtime (${reason}) from ${url}`);
+
+        const parentDir = path.dirname(managedRuntimeDir);
+        fs.mkdirSync(parentDir, { recursive: true });
+        const stamp = `${process.pid}-${Date.now()}`;
+        tmpZip = path.join(parentDir, `.orca-pet-runtime-${stamp}.zip`);
+        stageDir = path.join(parentDir, `.orca-pet-stage-${stamp}`);
+
+        let fetchErr = null;
+        if (typeof fetchFn === 'function') {
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          const timer = controller ? setTimeout(() => controller.abort(), RUNTIME_DOWNLOAD_TIMEOUT_MS) : null;
+          try {
+            const res = await fetchFn(url, {
+              redirect: 'follow',
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+            if (!res || !res.ok) {
+              const statusInfo = res ? `HTTP ${res.status}` : '网络无响应';
+              throw new Error(`下载失败（${statusInfo}）：${url}`);
+            }
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length < 1024) {
+              throw new Error(`下载的文件体积异常（${buf.length} bytes），请检查下载地址`);
+            }
+            fs.writeFileSync(tmpZip, buf);
+          } catch (err) {
+            fetchErr = err;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        } else {
+          fetchErr = new Error('当前 Node 运行时不支持 fetch');
+        }
+
+        if (fetchErr) {
+          const fetchReason = fetchErr && fetchErr.name === 'AbortError'
+            ? 'fetch 超时'
+            : (fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr));
+          orca.log(`[pet-state-bridge] fetch failed (${fetchReason}), falling back to curl.exe...`);
+          try {
+            if (fs.existsSync(tmpZip)) fs.rmSync(tmpZip, { force: true });
+            await curlDownloadFn(url, tmpZip);
+          } catch (curlErr) {
+            const curlReason = curlErr && curlErr.message ? curlErr.message : String(curlErr);
+            throw new Error(`${fetchReason}；${curlReason}`);
+          }
+        }
+
+        const zipSize = fs.existsSync(tmpZip) ? fs.statSync(tmpZip).size : 0;
+        if (zipSize < 1024) {
+          throw new Error(`下载的文件体积异常（${zipSize} bytes），请检查下载地址`);
+        }
+
+        setRuntimeInstallState({
+          status: 'extracting',
+          message: '正在解压安装官方宠物运行时…',
+          error: '',
+          url,
+        });
+        fs.mkdirSync(stageDir, { recursive: true });
+        await extractZipFn(tmpZip, stageDir);
+
+        const extractedRoot = findExtractedPetRoot(stageDir);
+        if (!extractedRoot || !isValidPetRoot(extractedRoot)) {
+          throw new Error('压缩包中未找到 bin\\OrcaPet.exe，请确认 release 资产完整');
+        }
+
+        if (fs.existsSync(managedRuntimeDir)) {
+          fs.rmSync(managedRuntimeDir, { recursive: true, force: true });
+        }
+        try {
+          fs.renameSync(extractedRoot, managedRuntimeDir);
+        } catch {
+          fs.cpSync(extractedRoot, managedRuntimeDir, { recursive: true, force: true });
+        }
+
+        if (!isValidPetRoot(managedRuntimeDir)) {
+          throw new Error(`安装目录缺少 bin\\OrcaPet.exe：${managedRuntimeDir}`);
+        }
+
+        setRuntimeInstallState({
+          status: 'ready',
+          message: `已自动安装官方宠物运行时 v${pluginVersion}`,
+          error: '',
+          url,
+        });
+        orca.log(`[pet-state-bridge] installed pet runtime -> ${managedRuntimeDir}`);
+        return { ok: true, petRoot: managedRuntimeDir };
+      } catch (err) {
+        const errMsg = err && err.name === 'AbortError'
+          ? '下载超时（请检查网络或在设置中配置镜像下载地址）'
+          : (err && err.message ? err.message : String(err));
+        setRuntimeInstallState({
+          status: 'error',
+          message: '',
+          error: errMsg,
+          url,
+        });
+        orca.log(`[pet-state-bridge] runtime auto-install failed: ${errMsg}`);
+        return { ok: false, error: errMsg };
+      } finally {
+        try { if (tmpZip && fs.existsSync(tmpZip)) fs.rmSync(tmpZip, { force: true }); } catch { /* ignore */ }
+        try { if (stageDir && fs.existsSync(stageDir)) fs.rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        runtimeInstallInFlight = null;
+      }
+    })();
+
+    return runtimeInstallInFlight;
+  }
+
   async function launchPet(reason) {
     if (disposed) return { started: false, reason: 'disposed' };
     if (launchInFlight) return launchInFlight;
@@ -1477,7 +1739,16 @@ export default async function activate(orca, testHooks = null) {
         if (!getPetExePath()) {
           await resolvePaths(true);
         }
-        const exe = getPetExePath();
+        let exe = getPetExePath();
+        const allowAutoInstall = reason === 'orca-autostart' || reason === 'panel-start' || reason === 'panel-restart';
+        if ((!exe || !fs.existsSync(exe)) && allowAutoInstall && petRootSource !== 'multiple-candidates') {
+          const dl = await ensureManagedRuntime(reason);
+          if (!dl.ok) {
+            return { started: false, reason: 'runtime_download_failed', error: dl.error };
+          }
+          await resolvePaths(false);
+          exe = getPetExePath();
+        }
         if (!exe || !fs.existsSync(exe)) {
           orca.log(`[pet-state-bridge] OrcaPet.exe not found (petRoot="${resolvedPetRoot || '(unresolved)'}", source="${petRootSource}")`);
           return { started: false, reason: 'exe_missing' };
@@ -1666,7 +1937,11 @@ export default async function activate(orca, testHooks = null) {
       : (preferDiscovery ? await discoverCandidatesFn() : []);
     discoveredCandidates = candidates;
     const runningAvalonia = candidates.filter((c) => c.isAvalonia);
-    const staticFallback = pickStaticFallbackPetRoot();
+    const staticFallback = pickStaticFallbackPetRoot({
+      provenanceRoot: discoverInstallProvenancePetRoot(pluginRoot),
+      siblingRoot: normalizePetRoot(path.resolve(pluginRoot, '..')),
+      managedRoot: managedRuntimeDir,
+    });
 
     if (configuredPetRoot) {
       const candidate = normalizePetRoot(configuredPetRoot);
@@ -1767,6 +2042,7 @@ export default async function activate(orca, testHooks = null) {
       const res = await orca.settings.get();
       configuredPetRoot = res && typeof res.petRoot === 'string' ? res.petRoot.trim() : '';
       configuredStateFilePath = res && typeof res.stateFilePath === 'string' ? res.stateFilePath.trim() : '';
+      configuredRuntimeDownloadUrl = res && typeof res.runtimeDownloadUrl === 'string' ? res.runtimeDownloadUrl.trim() : '';
       const rawEnvs = res && typeof res.remoteEnvironments === 'string' ? res.remoteEnvironments : '';
       remoteEnvironments = rawEnvs
         .split(/[,，]/)
@@ -1775,6 +2051,7 @@ export default async function activate(orca, testHooks = null) {
     } catch {
       configuredPetRoot = '';
       configuredStateFilePath = '';
+      configuredRuntimeDownloadUrl = '';
       remoteEnvironments = [];
     }
     await resolvePaths(preferDiscovery);
@@ -2327,6 +2604,7 @@ export default async function activate(orca, testHooks = null) {
         statePathMismatch,
         crashCircuitOpen,
         latestCrash,
+        runtimeInstall: { ...runtimeInstallState },
       };
     });
 
@@ -2869,8 +3147,16 @@ export default async function activate(orca, testHooks = null) {
           await launchPet('orca-autostart');
         }
         ensurePetWatchdog();
+      } else if (!configuredPetRoot && petRootSource !== 'multiple-candidates' && isAutoStartEnabled()) {
+        clearUserRequestedStop();
+        unexpectedExitStreak = 0;
+        await launchPet('orca-autostart');
+        if (resolvedPetRoot) {
+          ensureCfgStatePathAligned();
+          ensurePetWatchdog();
+        }
       } else {
-        orca.log('[pet-state-bridge] petRoot unresolved on startup; waiting for manual align or running OrcaPet.exe.');
+        orca.log('[pet-state-bridge] petRoot unresolved on startup; waiting for manual align, start click, or running OrcaPet.exe.');
       }
       await initialSync();
     } catch (err) {
@@ -2921,6 +3207,9 @@ export default async function activate(orca, testHooks = null) {
 }
 
 export {
+  readPluginVersion,
+  getDefaultRuntimeDir,
+  getRuntimeDownloadUrl,
   normalizePetRoot,
   isValidPetRoot,
   isAvaloniaPetRoot,
